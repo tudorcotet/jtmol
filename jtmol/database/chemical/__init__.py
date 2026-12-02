@@ -10,10 +10,8 @@ Key differences from upstream:
     attrs dataclasses so they interoperate cleanly with JAX pytrees if
     they ever need to flow through ``jit`` or ``vmap`` (the chemical DB
     is static, so they are normally treated as aux data).
-  * We parse angle strings (e.g. ``"180.0 deg"``) into floats in radians
-    ourselves, with a small self-contained parser; if ``cattrs`` happens
-    to be installed and a caller wants to use it elsewhere, that's fine
-    too but we never depend on it here.
+  * Angle strings (e.g. ``"180.0 deg"``) are parsed into floats in radians
+    by :func:`jtmol.utility.angle.parse_angle`.
   * A recursive ``_structure`` function walks the YAML tree and matches
     ``dict`` keys against each attrs class' field names, converting
     lists into tuples when the annotated type is ``Tuple[...]``.
@@ -21,6 +19,7 @@ Key differences from upstream:
 
 from __future__ import annotations
 
+import functools
 import os
 import typing
 from typing import Any, NewType, Optional, Tuple
@@ -43,6 +42,50 @@ _ACCEPTOR_HYBRIDIZATIONS = {"sp2", "sp3", "ring"}
 
 BondAngle = NewType("BondAngle", float)
 DihedralAngle = NewType("DihedralAngle", float)
+
+# (atom1, atom2, bond_type, in_ring)
+Bond = Tuple[str, str, str, bool]
+
+CoordinationGeometry = NewType("CoordinationGeometry", str)
+
+# Vertices per coordination geometry. "irregular" is untemplated: only
+# metal-ligand distances are restrained.
+GEOMETRY_SITE_COUNT = {
+    "linear": 2,
+    "trigonal": 3,
+    "tetrahedral": 4,
+    "square_planar": 4,
+    "trigonal_bipyramidal": 5,
+    "square_pyramidal": 5,
+    "octahedral": 6,
+    "irregular": None,
+}
+
+# Residue sets written by a support script live in their own files.
+GENERATED_RESIDUE_FILES = (
+    "d_amino_acids.yaml",
+    "metal_ions.yaml",
+    "metal_clusters.yaml",
+)
+
+
+# The nucleic acid residues write their bond orders as integers.
+_BOND_ORDER_NAMES = {1: "SINGLE", 2: "DOUBLE", 3: "TRIPLE"}
+
+
+def _normalize_bonds(raw: dict) -> None:
+    """Expand 2- and 3-field bond entries to (atom1, atom2, type, in_ring)."""
+    for key, field in (("residues", "bonds"), ("variants", "add_bonds")):
+        for entry in raw.get(key) or ():
+            entry[field] = [
+                (
+                    b[0],
+                    b[1],
+                    _BOND_ORDER_NAMES.get(b[2], b[2]) if len(b) > 2 else "SINGLE",
+                    bool(b[3]) if len(b) > 3 else False,
+                )
+                for b in entry.get(field) or ()
+            ]
 
 
 def _parse_acceptor_hybridization(v: Any) -> Optional[str]:
@@ -73,18 +116,39 @@ class AtomType:
     is_hydroxyl: bool = False
     is_polarh: bool = False
     acceptor_hybridization: Optional[AcceptorHybridization] = None
+    # Metals are typed per oxidation state: it sets both the charge and the
+    # Lennard-Jones radius.
+    is_metal: bool = False
+    oxidation_state: Optional[int] = None
+    # Donates a lone pair to a metal. Distinct from is_acceptor, which follows
+    # hbond typing and excludes thiolate and thioether sulfur.
+    is_metal_donor: bool = False
+    # The type this atom takes when a covalent bond replaces its hydrogen.
+    conjugated_type: Optional[str] = None
 
 
 @attr.s(auto_attribs=True, frozen=True, slots=True)
 class Atom:
     name: str
     atom_type: str
+    # Type used for generic bonded lookup when it differs from atom_type.
+    genbonded_type: Optional[str] = None
+    # Peptide role used as a fallback in cross-residue Cartesian lookup.
+    cartbonded_reference: Optional[str] = None
 
 
 @attr.s(auto_attribs=True, frozen=True, slots=True)
 class AtomAlias:
     name: str
     alt_name: str
+
+
+@attr.s(auto_attribs=True, frozen=True, slots=True)
+class Name3Alias:
+    """An input residue name that is read, scored and written as another's."""
+
+    name3: str
+    read_as: str
 
 
 @attr.s(auto_attribs=True, frozen=True, slots=True)
@@ -102,6 +166,12 @@ class Icoor:
 class Connection:
     name: str
     atom: str
+    type: str = "SINGLE"
+    # Whether the bond this connection completes closes a ring.
+    in_ring: bool = False
+    # False for a bond outside the kinematic tree (a disulfide, a metal-ligand
+    # bond); it still counts for count-pair.
+    kinematic: bool = True
 
 
 @attr.s(auto_attribs=True, frozen=True, slots=True)
@@ -125,18 +195,16 @@ class ChiSamples:
     chi_dihedral: str
     samples: Tuple[float, ...]
     expansions: Tuple[float, ...]
-
-
-@attr.s(auto_attribs=True, frozen=True, slots=True)
-class SidechainBuilding:
-    chi_samples: ChiSamples
+    # A proton chi turns a hydrogen; any other sampled chi moves heavy atoms.
+    is_proton: bool = True
 
 
 @attr.s(auto_attribs=True, frozen=True, slots=True)
 class PolymerProperties:
     is_polymer: bool
-    polymer_type: str
-    backbone_type: str
+    # None for a non-polymer.
+    polymer_type: Optional[str]
+    backbone_type: Optional[str]
     mainchain_atoms: Optional[Tuple[str, ...]]
     sidechain_chirality: str
     termini_variants: Tuple[str, ...]
@@ -159,28 +227,66 @@ class ChemicalProperties:
     virtual: Tuple[str, ...]
 
 
+@attr.s(auto_attribs=True, frozen=True, slots=True)
+class MetalSite:
+    """The coordination sites on one metal atom of a residue type."""
+
+    metal_atom: str
+    geometry: CoordinationGeometry
+    # In-block atoms filling sites.
+    internal_satisfiers: Tuple[str, ...] = ()
+    # Free-site directions.
+    site_virts: Tuple[str, ...] = ()
+    # Connections a donor fills, parallel to site_virts.
+    site_connections: Tuple[str, ...] = ()
+
+
+def _no_patch_separator(instance, attribute, value):
+    # Type names split on ':' into base and patches.
+    if ":" in value:
+        raise ValueError(f"residue base_name {value!r} contains ':'")
+
+
 @attr.s(auto_attribs=True)
 class RawResidueType:
     """Residue definition.
 
-    Mirrors the upstream class: not slotted / not frozen, so downstream
-    patching code is still able to mutate fields in place (e.g. the
-    variant-application pipeline does this).
+    Not slotted and not frozen: the patching code mutates fields in place.
+    Each bond is ``(atom1, atom2, bond_type, in_ring)``.
     """
 
     name: str
-    base_name: str
+    base_name: str = attr.ib(validator=_no_patch_separator)
     name3: str
     io_equiv_class: str
     atoms: Tuple[Atom, ...]
     atom_aliases: Tuple[AtomAlias, ...]
-    bonds: Tuple[Tuple[str, str], ...]
+    bonds: Tuple[Bond, ...]
     connections: Tuple[Connection, ...]
     torsions: Tuple[Torsion, ...]
     icoors: Tuple[Icoor, ...]
     properties: ChemicalProperties
     chi_samples: Tuple[ChiSamples, ...]
     default_jump_connection_atom: str
+    # True when the hydrogens were regenerated from a SMILES, so input
+    # hydrogen names do not correspond and pose construction rebuilds them.
+    hydrogens_regenerated: bool = False
+    is_ligand_fragment: bool = False
+    # Residue type supplying each torsion potential; None means no reference.
+    rama_reference: Optional[str] = None
+    dunbrack_reference: Optional[str] = None
+    na_base_reference: Optional[str] = None
+    # The residue is the mirror image of its reference (D-amino acids).
+    reference_mirrored: bool = False
+    # Unique only within a backbone type: "a" is both DA and RA.
+    one_letter_code: Optional[str] = None
+    # Attachment atom, partner equivalence class, partner atom.
+    conjugation_context: Tuple[Tuple[str, str, str], ...] = ()
+    # One entry per metal atom this residue carries.
+    metal_sites: Tuple[MetalSite, ...] = ()
+    # Output only: the chemical order of each bond whose ``bonds`` order is a
+    # topology order, as (atom, atom, order).
+    io_bond_orders: Tuple[Tuple[str, str, str], ...] = ()
 
     def atom_name(self, index: int) -> str:
         return self.atoms[index].name
@@ -190,25 +296,31 @@ class RawResidueType:
 class IcoorVariant:
     name: str
     source: Optional[str] = None
-    phi: Optional[DihedralAngle] = 0.0
-    theta: Optional[BondAngle] = 0.0
-    d: Optional[float] = 0.0
+    # None means "take the source's", so 0.0 can be asked for outright.
+    phi: Optional[DihedralAngle] = None
+    theta: Optional[BondAngle] = None
+    d: Optional[float] = None
     parent: Optional[str] = None
     grand_parent: Optional[str] = None
     great_grand_parent: Optional[str] = None
 
 
 @attr.s(auto_attribs=True, frozen=True, slots=True)
-class PolymerPropertiesVariant:
-    polymer_type: str
+class VariantScope:
+    """Which base residue types a patch may match. An unset field places no
+    restriction."""
+
+    backbone_types: Optional[Tuple[str, ...]] = None
+    base_names: Optional[Tuple[str, ...]] = None
+
+    def matches(self, res: RawResidueType) -> bool:
+        if self.base_names is not None and res.base_name not in self.base_names:
+            return False
+        backbone = res.properties.polymer.backbone_type
+        return self.backbone_types is None or backbone in self.backbone_types
 
 
 @attr.s(auto_attribs=True, frozen=True, slots=True)
-class ChemicalPropertiesVariant:
-    polymer: Optional[PolymerPropertiesVariant] = None
-
-
-@attr.s(auto_attribs=True)
 class VariantType:
     name: str
     display_name: str
@@ -218,13 +330,84 @@ class VariantType:
     add_atom_aliases: Tuple[AtomAlias, ...]
     modify_atoms: Tuple[Atom, ...]
     add_connections: Tuple[Connection, ...]
-    add_bonds: Tuple[Tuple[str, str], ...]
+    add_bonds: Tuple[Bond, ...]
     icoors: Tuple[IcoorVariant, ...]
+    add_torsions: Tuple[Torsion, ...] = ()
+    add_chi_samples: Tuple[ChiSamples, ...] = ()
+    applies_to: VariantScope = VariantScope()
+
+
+def l_base_name(restype) -> str:
+    """The L residue type a block type's base name corresponds to.
+
+    A D-amino acid is named after the L form it mirrors. Tautomer and
+    disulfide states belong to the sidechain, which a mirror image shares.
+    """
+    base = restype.base_name
+    if restype.properties.polymer.sidechain_chirality == "d":
+        return base[1:]
+    return base
+
+
+def special_case_key(restype) -> str:
+    """Which form of its io class a base residue type is.
+
+    The key separates the types that share one input residue name: a metal's
+    coordination geometry, ``"dep"`` for a form without its titratable
+    hydrogen, ``"cyd"``, ``"hisd"``, ``"hispos"``, else ``"default"``.
+    """
+    if restype.metal_sites:
+        return restype.metal_sites[0].geometry
+    if restype.properties.protonation.protonation_state == "negatively_charged":
+        return "dep"
+    return {"CYD": "cyd", "HIS_D": "hisd", "HIS_POS": "hispos"}.get(l_base_name(restype), "default")
+
+
+def site_connections(restype) -> Tuple[str, ...]:
+    """Every free-site connection of a residue's metals. A site's index is its
+    position here, so a cluster's sites run on across its metals."""
+    return tuple(name for site in restype.metal_sites for name in site.site_connections)
+
+
+def is_metal_cluster(restype) -> bool:
+    """Whether a residue's metals are a cluster: several, or bonded in-residue."""
+    sites = restype.metal_sites
+    return len(sites) > 1 or any(site.internal_satisfiers for site in sites)
+
+
+_METAL_TABLE = None
+
+
+def metal_table() -> dict:
+    """The metal reference table in ``chemical/metals.yaml``, loaded once."""
+    global _METAL_TABLE
+    if _METAL_TABLE is None:
+        _METAL_TABLE = load_yaml(
+            os.path.join(os.path.dirname(__file__), "..", "default", "chemical", "metals.yaml")
+        )
+    return _METAL_TABLE
+
+
+def ideal_distances(ion: dict, donor_radii: dict) -> dict:
+    """Measured metal-ligand distances, completed by ionic_radius + donor_radius."""
+    out = dict(ion["distances"])
+    for donor, radius in donor_radii.items():
+        out.setdefault(donor, round(ion["ionic_radius"] + radius, 3))
+    return out
 
 
 # --------------------------------------------------------------------- #
 # YAML -> dataclass structurer                                           #
 # --------------------------------------------------------------------- #
+
+
+@functools.lru_cache(maxsize=None)
+def _type_hints(t: type) -> dict:
+    """Field types of an attrs class, with forward references resolved."""
+    try:
+        return typing.get_type_hints(t)
+    except Exception:
+        return {a.name: a.type for a in t.__attrs_attrs__}
 
 
 def _is_attrs_class(t: Any) -> bool:
@@ -262,8 +445,15 @@ def _structure(value: Any, target_type: Any) -> Any:
     # Custom scalar hooks -------------------------------------------------
     if target_type is BondAngle or target_type is DihedralAngle:
         return _parse_angle(value)
+    # an integer written for a float field is a float, as in upstream's loader
+    if target_type is float and isinstance(value, int) and not isinstance(value, bool):
+        return float(value)
     if target_type is AcceptorHybridization:
         return _parse_acceptor_hybridization(value)
+    if target_type is CoordinationGeometry:
+        if value not in GEOMETRY_SITE_COUNT:
+            raise ValueError(f"Invalid CoordinationGeometry value: {value!r}")
+        return value
 
     # Nested attrs dataclasses --------------------------------------------
     if _is_attrs_class(target_type):
@@ -272,11 +462,7 @@ def _structure(value: Any, target_type: Any) -> Any:
                 f"Expected mapping for {target_type.__name__}, got {type(value).__name__}"
             )
         kwargs = {}
-        # Use resolved type hints so forward references (``"Foo"``) work.
-        try:
-            hints = typing.get_type_hints(target_type)
-        except Exception:
-            hints = {a.name: a.type for a in target_type.__attrs_attrs__}
+        hints = _type_hints(target_type)
         for field in target_type.__attrs_attrs__:
             if field.name in value:
                 kwargs[field.name] = _structure(
@@ -286,9 +472,7 @@ def _structure(value: Any, target_type: Any) -> Any:
                 # Leave it for attrs to apply the default.
                 pass
             else:
-                raise KeyError(
-                    f"Missing required field {field.name!r} for {target_type.__name__}"
-                )
+                raise KeyError(f"Missing required field {field.name!r} for {target_type.__name__}")
         return target_type(**kwargs)
 
     # Generic container types ---------------------------------------------
@@ -326,30 +510,54 @@ class ChemicalDatabase:
     atom_types: Tuple[AtomType, ...]
     residues: Tuple[RawResidueType, ...]
     variants: Tuple[VariantType, ...]
+    name3_aliases: Tuple[Name3Alias, ...] = ()
 
     _default: typing.ClassVar[Optional["ChemicalDatabase"]] = None
 
     @classmethod
     def get_default(cls) -> "ChemicalDatabase":
-        """Load and return the default chemical database (once, memoized).
-
-        Looks for ``jtmol/database/default/chemical/chemical.yaml``
-        relative to this file.
-        """
+        """Load and return the default chemical database (once, memoized)."""
         if cls._default is None:
-            default_path = os.path.join(
-                os.path.dirname(__file__), "..", "default", "chemical"
-            )
+            default_path = os.path.join(os.path.dirname(__file__), "..", "default", "chemical")
             cls._default = cls.from_file(default_path)
         return cls._default
 
     @classmethod
     def from_file(cls, path: str) -> "ChemicalDatabase":
-        """Load a ``ChemicalDatabase`` from ``<path>/chemical.yaml``."""
-        yaml_path = os.path.join(path, "chemical.yaml")
-        with open(yaml_path, "r") as infile:
-            raw = yaml.safe_load(infile)
+        """Load ``<path>/chemical.yaml`` and the generated residue files."""
+        raw = load_yaml(os.path.join(path, "chemical.yaml"))
+        for generated in GENERATED_RESIDUE_FILES:
+            generated_path = os.path.join(path, generated)
+            if os.path.exists(generated_path):
+                raw["residues"].extend(load_yaml(generated_path)["residues"])
+        _normalize_bonds(raw)
         return _structure(raw, cls)
+
+
+def load_yaml(path: str) -> Any:
+    # The C loader is about ten times faster on the residue files.
+    with open(path, "r") as infile:
+        return yaml.load(infile, Loader=getattr(yaml, "CSafeLoader", yaml.SafeLoader))
+
+
+def _safe_load(stream) -> Any:
+    return yaml.load(stream, Loader=getattr(yaml, "CSafeLoader", yaml.SafeLoader))
+
+
+def _normalize_bond_tuples(raw: Any) -> Any:
+    """Expand 2- and 3-field bonds in a database dict, or in a list of residue
+    or variant dicts, to (atom1, atom2, type, in_ring)."""
+    if isinstance(raw, dict):
+        _normalize_bonds(raw)
+    elif isinstance(raw, list):
+        for key, field in (("residues", "bonds"), ("variants", "add_bonds")):
+            _normalize_bonds({key: [e for e in raw if field in e]})
+    return raw
+
+
+def _site_connections(restype) -> Tuple[str, ...]:
+    """Every free-site connection of a residue's metals, in site order."""
+    return tuple(name for site in restype.metal_sites for name in site.site_connections)
 
 
 __all__ = [
@@ -360,29 +568,28 @@ __all__ = [
     "AtomType",
     "Atom",
     "AtomAlias",
+    "Name3Alias",
+    "Bond",
+    "MetalSite",
+    "VariantScope",
+    "GEOMETRY_SITE_COUNT",
+    "l_base_name",
+    "special_case_key",
+    "site_connections",
+    "is_metal_cluster",
+    "metal_table",
+    "ideal_distances",
+    "load_yaml",
     "Icoor",
     "Connection",
     "UnresolvedAtom",
     "Torsion",
     "ChiSamples",
-    "SidechainBuilding",
     "PolymerProperties",
     "ProtonationProperties",
     "ChemicalProperties",
     "RawResidueType",
     "IcoorVariant",
-    "PolymerPropertiesVariant",
-    "ChemicalPropertiesVariant",
     "VariantType",
     "ChemicalDatabase",
 ]
-
-
-if __name__ == "__main__":
-    # Smoke test: load the default database that ships with jtmol.
-    # Not executed during packaging -- just here for manual sanity checks.
-    db = ChemicalDatabase.get_default()
-    print(f"elements: {len(db.element_types)}")
-    print(f"atom_types: {len(db.atom_types)}")
-    print(f"residues: {len(db.residues)}")
-    print(f"variants: {len(db.variants)}")

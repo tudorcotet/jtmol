@@ -1,8 +1,8 @@
-"""Regression-snapshot test for jtmol's 21 active score channels.
+"""Regression-snapshot test for jtmol's active score channels.
 
 Loads a small panel of PDBs, scores them with
 :func:`jtmol.beta2016_score_function`, captures every active per-term
-energy (now including ``gen_torsions``) into
+energy into
 ``tests/snapshots/panel_energies.csv``, and on subsequent runs asserts
 the live values still match the committed snapshot.
 
@@ -54,7 +54,8 @@ import jax
 
 _REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 
-# PDB locations per the task brief: 1ubq/1qys come from the jtmol test
+
+# 1ubq/1qys come from the jtmol test
 # data dir; 1r21/3plc/6DMZ_A come from upstream's tests/data/pdb so
 # their goldens stay aligned with what upstream tmol used.
 def _up(rel: str) -> str:
@@ -65,7 +66,7 @@ PDB_PATHS: dict[str, str] = {
     # Original single-chain baselines.
     "1ubq": os.path.join(_REPO_ROOT, "jtmol/tests/data/1ubq.pdb"),
     "1qys": os.path.join(_REPO_ROOT, "jtmol/tests/data/1qys.pdb"),
-    "1r21": _up("1r21.pdb"),
+    "1r21": _up("1R21.pdb"),
     "3plc": _up("3plc.pdb"),
     "6DMZ_A": _up("6DMZ_A.pdb"),
     # Size-graded fixtures (upstream bysize set): fold + composition
@@ -81,11 +82,9 @@ PDB_PATHS: dict[str, str] = {
     "7OPB": os.path.join(_REPO_ROOT, "jtmol/tests/data/7OPB.pdb"),
 }
 
-SNAPSHOT_PATH = os.path.join(
-    os.path.dirname(__file__), "snapshots", "panel_energies.csv"
-)
+SNAPSHOT_PATH = os.path.join(os.path.dirname(__file__), "snapshots", "panel_energies.csv")
 
-# Tolerances per the task brief. Tight enough to catch real regressions
+# Tight enough to catch real regressions
 # in any term, loose enough to absorb the float32 jitter that JAX's
 # reduction order produces on different host devices.
 ATOL = 1e-3
@@ -98,14 +97,13 @@ RTOL = 1e-4
 
 
 def _build_full_sfxn() -> tuple[object, list[str]]:
-    """Return ``(sfxn, channel_names)`` for the 21 active beta2016 channels.
+    """Return ``(sfxn, channel_names)`` for the active channels.
 
-    Snapshot stores *unweighted* per-term energies so a future change to
-    the published beta_nov2016 weights doesn't churn the snapshot — only
-    a change in the underlying term math does. We start from
-    :func:`beta2016_score_function`, capture its active channel set
-    (21 today: every beta2016 weight plus ``gen_torsions``), then
-    override every weight to 1.0.
+    The snapshot stores *unweighted* per-term energies, so it depends on
+    the term math and not on the beta_nov2016 weights. The function starts
+    from :func:`beta2016_score_function`, captures its active channel set
+    (the score types ``beta2016.sfxn`` weights), then
+    overrides every weight to 1.0.
     """
     import jtmol
 
@@ -127,7 +125,7 @@ def _score_pdb(name: str, path: str) -> tuple[dict[str, float], float, str | Non
 
     try:
         ps = jtmol.pose_stack_from_pdb(path)
-    except Exception as e:  # noqa: BLE001 — surface any load failure as a skip
+    except Exception as e:  # noqa: BLE001 - surface any load failure as a skip
         return {}, 0.0, f"load failed: {type(e).__name__}: {e}"
 
     try:
@@ -138,13 +136,11 @@ def _score_pdb(name: str, path: str) -> tuple[dict[str, float], float, str | Non
         return {}, 0.0, f"score failed: {type(e).__name__}: {e}"
 
     # ``score_by_term`` returns weighted values, but every weight is 1.0
-    # so weighted == unweighted. Filter to the 21 beta2016 channels so
+    # so weighted == unweighted. Filter to those channels so
     # the snapshot stays scoped to what beta_nov2016_cart actually uses.
     wanted = set(channel_names)
     energies = {
-        st.name: float(np.asarray(v).sum())
-        for st, v in per_term.items()
-        if st.name in wanted
+        st.name: float(np.asarray(v).sum()) for st, v in per_term.items() if st.name in wanted
     }
     total = float(sum(energies.values()))
 
@@ -154,8 +150,10 @@ def _score_pdb(name: str, path: str) -> tuple[dict[str, float], float, str | Non
     # given device, so any mismatch here means real nondeterminism
     # (or a bug in coords_override threading) crept in.
     try:
+
         def _energy(coords):
             return sfxn(ps, state=state, coords_override=coords).sum()
+
         jit_energy = jax.jit(_energy)
         e1 = float(jit_energy(ps.coords))
         e2 = float(jit_energy(ps.coords))
@@ -230,7 +228,7 @@ class PanelSnapshotTest(unittest.TestCase):
             # Visible in pytest -v / unittest -v output; not a failure.
             sys.stderr.write(f"[panel-snapshot] SKIP {pdb}: {reason}\n")
 
-        self.assertTrue(rows, "No PDBs scored successfully — panel is empty.")
+        self.assertTrue(rows, "No PDBs scored successfully - panel is empty.")
 
         if not os.path.exists(SNAPSHOT_PATH):
             _write_snapshot(rows)
@@ -259,17 +257,11 @@ class PanelSnapshotTest(unittest.TestCase):
 
         problems: list[str] = []
         if missing:
-            problems.append(
-                f"{len(missing)} snapshot rows missing from live: {missing}"
-            )
+            problems.append(f"{len(missing)} snapshot rows missing from live: {missing}")
         if extra:
-            problems.append(
-                f"{len(extra)} live rows not in snapshot (new channel?): {extra}"
-            )
+            problems.append(f"{len(extra)} live rows not in snapshot (new channel?): {extra}")
         if mismatches:
-            problems.append(
-                "Energy mismatches beyond tolerance:\n" + "\n".join(mismatches)
-            )
+            problems.append("Energy mismatches beyond tolerance:\n" + "\n".join(mismatches))
 
         if problems:
             self.fail(

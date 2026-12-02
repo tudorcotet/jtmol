@@ -1,9 +1,7 @@
 """Generic-bonded torsion parameter database.
 
-Port of upstream :mod:`tmol.database.scoring.genbonded`. Same attrs
-classes and YAML schema as upstream; uses plain ``yaml.safe_load``
-(no cattrs) — the upstream module already did this so the port is
-essentially verbatim.
+Counterpart of :mod:`tmol.database.scoring.genbonded`, with the same attrs
+classes and YAML schema, read with plain YAML (no cattrs) as upstream does.
 
 Energy form (proper torsion, per `potentials.hh`):
 
@@ -25,7 +23,7 @@ from itertools import permutations
 from typing import Dict, FrozenSet, List, Optional, Tuple
 
 import attr
-import yaml
+from jtmol.database.chemical import load_yaml
 
 
 # Which Rosetta bond bins each database bond-char covers (for btidx 1-8).
@@ -33,16 +31,14 @@ import yaml
 # BondName: 1=single, 2=double, 3=triple, 4=aromatic.
 _BOND_CHAR_COVERED_BINS: Dict[str, FrozenSet[int]] = {
     "~": frozenset({1, 2, 3, 4, 5, 6, 7, 8}),  # any bond
-    "@": frozenset({2, 4, 6, 8}),               # any bond, in ring
-    "-": frozenset({1, 2}),                      # single, ring or not
-    "=": frozenset({3, 4}),                      # double
-    "#": frozenset({5, 6}),                      # triple
-    ":": frozenset({7, 8}),                      # aromatic
+    "@": frozenset({2, 4, 6, 8}),  # any bond, in ring
+    "-": frozenset({1, 2}),  # single, ring or not
+    "=": frozenset({3, 4}),  # double
+    "#": frozenset({5, 6}),  # triple
+    ":": frozenset({7, 8}),  # aromatic
 }
 
-_BOND_CHAR_BIN_COUNT: Dict[str, int] = {
-    c: len(bins) for c, bins in _BOND_CHAR_COVERED_BINS.items()
-}
+_BOND_CHAR_BIN_COUNT: Dict[str, int] = {c: len(bins) for c, bins in _BOND_CHAR_COVERED_BINS.items()}
 
 
 def _bond_btidx(bond_type_int: int, is_ring: bool) -> int:
@@ -77,6 +73,9 @@ class GenBondedDatabase:
     """Genbonded torsion + improper parameter database."""
 
     atom_hierarchy: Dict[str, List[str]]
+    # Atom types the Rosetta terms score directly. A dihedral whose two
+    # central atoms are both of this kind is left to those terms.
+    rosetta_typed: FrozenSet[str]
     torsions: Tuple[GenBondedTorsionEntry, ...]
     impropers: Tuple[GenBondedImproperEntry, ...]
     coverage: Dict[str, int]
@@ -85,13 +84,13 @@ class GenBondedDatabase:
     # Lazy index built post-init; not part of equality / repr.
     _torsion_index: Dict[
         Tuple[str, str, str, str],
-        List[Tuple[float, FrozenSet[int], GenBondedTorsionEntry]],
+        List[Tuple[Tuple[float, int], FrozenSet[int], GenBondedTorsionEntry]],
     ] = attr.ib(init=False, factory=dict, eq=False, repr=False)
 
     def __attrs_post_init__(self) -> None:
-        mm4 = self.multi_max ** 4
+        mm4 = self.multi_max**4
         index = self._torsion_index
-        for entry in self.torsions:
+        for order, entry in enumerate(self.torsions):
             covered = _BOND_CHAR_COVERED_BINS.get(entry.bond)
             if covered is None:
                 continue
@@ -100,7 +99,8 @@ class GenBondedDatabase:
             for at in entry.atoms:
                 atom_cov *= self.coverage.get(at, 1)
             mult = bin_count * mm4 + atom_cov
-            record = (mult, covered, entry)
+            # Equal multiplicities resolve by source order.
+            record = ((mult, order), covered, entry)
             for key in {entry.atoms, entry.atoms[::-1]}:
                 index.setdefault(key, []).append(record)
         for bucket in index.values():
@@ -109,13 +109,14 @@ class GenBondedDatabase:
     # ------------------------------------------------------------------
     @classmethod
     def from_file(cls, path: str) -> "GenBondedDatabase":
-        with open(path, "r") as fh:
-            raw = yaml.safe_load(fh)
+        raw = load_yaml(path)
 
         atom_hierarchy: Dict[str, List[str]] = {}
-        for atom_type, fallbacks in raw.get("atoms", {}).items():
-            if fallbacks:
-                atom_hierarchy[atom_type] = list(fallbacks)
+        for section in ("atoms", "rosetta_atoms"):
+            for atom_type, fallbacks in raw.get(section, {}).items():
+                if fallbacks:
+                    atom_hierarchy[atom_type] = list(fallbacks)
+        rosetta_typed = frozenset(raw.get("rosetta_atoms", {}))
 
         coverage: Dict[str, int] = {}
         for hier in atom_hierarchy.values():
@@ -152,6 +153,7 @@ class GenBondedDatabase:
 
         return cls(
             atom_hierarchy=atom_hierarchy,
+            rosetta_typed=rosetta_typed,
             torsions=tuple(torsion_list),
             impropers=tuple(impropers_list),
             coverage=coverage,
@@ -186,7 +188,7 @@ class GenBondedDatabase:
         h4 = self.hierarchy_for(type4)
 
         best_entry: Optional[GenBondedTorsionEntry] = None
-        best_mult = float("inf")
+        best_priority = (float("inf"), 0)
         for e1 in h1:
             for e2 in h2:
                 for e3 in h3:
@@ -194,11 +196,11 @@ class GenBondedDatabase:
                         bucket = index.get((e1, e2, e3, e4))
                         if bucket is None:
                             continue
-                        for mult, covered, entry in bucket:
-                            if mult >= best_mult:
+                        for priority, covered, entry in bucket:
+                            if priority >= best_priority:
                                 break
                             if btidx in covered:
-                                best_mult = mult
+                                best_priority = priority
                                 best_entry = entry
                                 break
         return best_entry

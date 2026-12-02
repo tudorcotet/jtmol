@@ -1,7 +1,7 @@
 """JAX-native port of :mod:`tmol.kinematics`.
 
-Re-exports the core public API — datatypes, fold forest, forward /
-inverse kinematics, and move maps — so downstream modules can use
+Re-exports the core public API - datatypes, fold forest, forward /
+inverse kinematics, and move maps - so downstream modules can use
 ``from jtmol.kinematics import KinForest, ...`` without reaching
 into submodules.
 """
@@ -16,7 +16,7 @@ from .datatypes import (
 )
 from .fold_forest import FoldForest, EdgeType
 from .operations import forward_kin, inverse_kin, inverseKin
-from .move_map import MoveMap, CartesianMoveMap
+from .move_map import CartesianMoveMap, MinimizerMap, MoveMap
 from .scan_ordering import construct_kin_module_data
 
 
@@ -33,6 +33,7 @@ __all__ = [
     "inverse_kin",
     "inverseKin",
     "MoveMap",
+    "MinimizerMap",
     "CartesianMoveMap",
     "construct_kin_module_data",
 ]

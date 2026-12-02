@@ -27,12 +27,14 @@ instances -- any pytree with these fields works (the term calls
 
 from __future__ import annotations
 
-from typing import Any, Optional, Tuple
+from typing import Any, Optional, Sequence, Tuple
 
 import jax
 import jax.numpy as jnp
 
 from jtmol.score.common import connectivity_weight, interpolate, interpolate_to_zero
+from jtmol.score.common.cubic_hermite_polynomial import interpolate_to_zero_t
+from jtmol.score.common.take import settled
 
 # --------------------------------------------------------------------------- #
 # Constants                                                                    #
@@ -115,7 +117,7 @@ def vdw(dist: jax.Array, sigma: jax.Array, epsilon: jax.Array) -> jax.Array:
     pairs (e.g. two atoms at identical coordinates), which would give
     ``sd = sigma/0 = inf`` and propagate into the cotangent. The caller
     always masks this branch out of the forward sum, but ``jnp.where``
-    still pulls cotangents through both branches, so we need the
+    still pulls cotangents through both branches, hence the
     "double-where" trick: swap ``dist`` for a safe constant inside the
     division, then never look at the output on the masked-off path.
     """
@@ -139,16 +141,16 @@ def vdw_and_deriv(
     Returns ``(V, dV/ddist)``. Formula is analytic and matches the C++
     ``vdw<Real>::V_dV`` in ``lj.hh``.
 
-    Note: we hand-roll the derivative (instead of just ``jax.grad``)
+    The derivative is written out (instead of ``jax.grad``)
     because this expression appears *inside* the cpoly fade branch and
-    we need the derivative evaluated at ``cpoly_dmin`` (a per-pair
+    the derivative is needed at ``cpoly_dmin`` (a per-pair
     quantity) for every pair simultaneously -- a vmap over grad is
     slower than the analytic form.
 
     NaN-safety: ``dist`` is typically a *constant* (e.g. ``cpoly_dmin``
     or ``d_lin = sigma * 0.6``) and can be 0 when ``sigma == 0`` on a
     padded / virtual pair. The double-where guard below ensures both
-    the primal and the cotangent stay finite — even though the caller
+    the primal and the cotangent stay finite - even though the caller
     always masks this pair out of the final sum via ``jnp.where``.
     """
     safe_d = dist > 0.0
@@ -204,20 +206,21 @@ def lj_atr_rep(
     All branches are expressed with ``jnp.where``; the outputs are
     multiplied by ``connectivity_weight(bonded_path_length)``.
     """
-    sigma = lj_sigma(i_params, j_params, global_params)
-    # Geometric-mean well depth. Clamp to a tiny positive floor so
-    # ``sqrt`` has a finite gradient even when either wdepth is zero
-    # (virtual atoms / padding). The downstream mask still nulls these
-    # contributions out of the sum.
-    epsilon = jnp.sqrt(
-        jnp.maximum(i_params.lj_wdepth * j_params.lj_wdepth, 1e-12)
-    )
+    # sigma and epsilon are read all through the branches below: held as
+    # arrays where a CPU would compute them in every kernel (take.settled).
+    sigma = settled(lj_sigma(i_params, j_params, global_params))
+    # Geometric-mean well depth, exactly zero when either depth is zero: a
+    # metal's site virtuals are real atoms that sit within an angstrom of
+    # each other, where any floor on epsilon would be multiplied by the
+    # steep linear wall. The inner ``where`` keeps the gradient of ``sqrt``
+    # finite there.
+    depth_product = i_params.lj_wdepth * j_params.lj_wdepth
+    has_depth = depth_product > 0
+    epsilon = settled(jnp.where(has_depth, jnp.sqrt(jnp.where(has_depth, depth_product, 1.0)), 0.0))
 
     cpoly_dmax = jnp.asarray(global_params.max_dis, dtype=sigma.dtype)
     spline_start = cpoly_dmax - jnp.asarray(_FAR_FADE_WIDTH, dtype=sigma.dtype)
-    d_lin = sigma * jnp.asarray(
-        global_params.lj_dlin_sigma_factor, dtype=sigma.dtype
-    )
+    d_lin = sigma * jnp.asarray(global_params.lj_dlin_sigma_factor, dtype=sigma.dtype)
     cpoly_dmin_cap = cpoly_dmax - _LJ_CPOLY_DMIN_MAX_OFFSET
     cpoly_dmin = jnp.where(
         sigma > spline_start,
@@ -235,7 +238,7 @@ def lj_atr_rep(
     # non-fade pairs but masked out below).
     V_at_dmin, dV_at_dmin = vdw_and_deriv(cpoly_dmin, sigma, epsilon)
     # ``interpolate_to_zero`` returns y==0 at x==x1, so divide-by-zero is
-    # avoided by our region mask (``in_fade`` requires dist > cpoly_dmin,
+    # avoided by the region mask (``in_fade`` requires dist > cpoly_dmin,
     # which is strictly less than cpoly_dmax).
     V_fade = interpolate_to_zero(dist, cpoly_dmin, V_at_dmin, dV_at_dmin, cpoly_dmax)
 
@@ -270,8 +273,8 @@ def lj_atr_rep(
     # destabilises minimisation / fine-tuning through the energy. When a cap
     # is given, smoothly saturate the repulsive channel: ``cap*tanh(Vrep/cap)``
     # is ~identity for ``Vrep << cap`` (near-native pairs unchanged) and
-    # plateaus at ``cap`` for deep clashes, so a single overlapping pair can
-    # no longer produce an unbounded force. Attractive channel is untouched.
+    # plateaus at ``cap`` for deep clashes, so the force of a single
+    # overlapping pair is bounded. Attractive channel is untouched.
     if soft_core_cap is not None:
         c = jnp.asarray(soft_core_cap, dtype=Vrep.dtype)
         Vrep = c * jnp.tanh(Vrep / c)
@@ -330,7 +333,7 @@ def _f_desolv_and_deriv(
 ) -> Tuple[jax.Array, jax.Array]:
     """``f_desolv`` value and derivative (from ``lk_isotropic.hh``).
 
-    NaN-safe: see :func:`_f_desolv` — ``lk_lambda_i`` may be 0 for
+    NaN-safe: see :func:`_f_desolv` - ``lk_lambda_i`` may be 0 for
     virtual atoms and ``dist`` may be 0 on degenerate pairs. Both are
     guarded.
     """
@@ -340,9 +343,7 @@ def _f_desolv_and_deriv(
     dist_safe = jnp.where(safe_d, dist, 1.0)
     z = (dist - lj_radius_i) / lambda_safe
     exp_val = jnp.exp(-z * z)
-    coeff = (
-        -lk_volume_j * lk_dgfree_i / (2.0 * _PI_POW_1P5 * lambda_safe)
-    )
+    coeff = -lk_volume_j * lk_dgfree_i / (2.0 * _PI_POW_1P5 * lambda_safe)
     V = coeff * exp_val / (dist_safe * dist_safe)
     dV_ddist = (
         coeff
@@ -369,6 +370,7 @@ def _lk_one_sided_with_fade(
     lk_volume_j: jax.Array,
     cpoly_far_dmax: jax.Array,
     cpoly_far_dmin: jax.Array,
+    is_cc_pair: jax.Array,
 ) -> jax.Array:
     """One-direction LK with upstream's full close- and far-cpoly fades.
 
@@ -386,34 +388,41 @@ def _lk_one_sided_with_fade(
     * else (``dist <= cpoly_close_dmin``) -> flat plateau at
           ``f_desolv(d_min)``.
 
-    Here ``d_min = sigma * 0.89``,
-    ``cpoly_close_dmin = sqrt(max(d_min^2 - 1.45, 0.01))``, and
-    ``cpoly_close_dmax = sqrt(d_min^2 + 1.05)``.
+    Here ``d_min = sigma * 0.89`` (raised to ``max(d_min, 4.2)`` for
+    carbon-carbon pairs, ``is_cc_pair``), and the close-spline knots snap
+    to etable bins 1/20 A^2 apart: with ``n = floor(20 * d_min^2)``,
+    ``cpoly_close_dmin = sqrt(max(0, n - 29) / 20)`` and
+    ``cpoly_close_dmax = sqrt(min(n + 21, 405) / 20)`` (upstream #393).
 
     ``lj_sigma_ij`` is the pair's effective LJ sigma (with H-bond
     overrides applied) obtained from :func:`lj_sigma`; it is shared
     between the two directions so the caller computes it once.
+    ``is_cc_pair`` is the symmetric carbon-carbon flag, likewise shared.
     """
     d_min = lj_sigma_ij * 0.89
-    # ``sqrt(max(d_min^2 - 1.45, 0.01))`` -- upstream guards negative/zero
-    # with a floor of 0.01 (i.e. cpoly_close_dmin >= 0.1).
-    cpoly_close_dmin = jnp.sqrt(jnp.maximum(d_min * d_min - 1.45, 0.01))
-    cpoly_close_dmax = jnp.sqrt(d_min * d_min + 1.05)
+    # C-C desolvation flatten (upstream tmol #393): for carbon-carbon pairs
+    # Rosetta raises d_min to 4.2 A, extending the close-range plateau so
+    # aliphatic/aromatic carbons barely desolvate each other.
+    d_min = settled(jnp.where(is_cc_pair, jnp.maximum(d_min, 4.2), d_min))
+    # Close-spline knots lie on etable bins spaced 1/20 A^2 apart
+    # (upstream tmol #393, ``lk_isotropic.hh``):
+    #   n = floor(20 * d_min^2)
+    #   cpoly_close_dmin = sqrt(max(0, n - 29) / 20)
+    #   cpoly_close_dmax = sqrt(min(n + 21, 405) / 20)
+    n_bin = jnp.floor(20.0 * d_min * d_min)
+    cpoly_close_dmin = jnp.sqrt(jnp.maximum(n_bin - 29.0, 0.0) / 20.0)
+    cpoly_close_dmax = jnp.sqrt(jnp.minimum(n_bin + 21.0, 405.0) / 20.0)
 
     # --- Far fade ------------------------------------------------------
     V_far_min, dV_far_min = _f_desolv_and_deriv(
         cpoly_far_dmin, lj_radius_i, lk_dgfree_i, lk_lambda_i, lk_volume_j
     )
-    V_far_fade = interpolate_to_zero(
-        dist, cpoly_far_dmin, V_far_min, dV_far_min, cpoly_far_dmax
-    )
+    V_far_fade = interpolate_to_zero(dist, cpoly_far_dmin, V_far_min, dV_far_min, cpoly_far_dmax)
 
     # --- Close plateau & close fade -----------------------------------
     # f_desolv at d_min (used as the plateau value and as the low
     # endpoint of the close fade).
-    V_at_dmin = _f_desolv(
-        d_min, lj_radius_i, lk_dgfree_i, lk_lambda_i, lk_volume_j
-    )
+    V_at_dmin = _f_desolv(d_min, lj_radius_i, lk_dgfree_i, lk_lambda_i, lk_volume_j)
     # f_desolv and its derivative at cpoly_close_dmax (upper endpoint
     # of the close fade).
     V_close_max, dV_close_max = _f_desolv_and_deriv(
@@ -432,9 +441,7 @@ def _lk_one_sided_with_fade(
     )
 
     # --- Bare f_desolv ------------------------------------------------
-    V_bare = _f_desolv(
-        dist, lj_radius_i, lk_dgfree_i, lk_lambda_i, lk_volume_j
-    )
+    V_bare = _f_desolv(dist, lj_radius_i, lk_dgfree_i, lk_lambda_i, lk_volume_j)
 
     # Nested ``where`` mirroring upstream's if/else-if cascade, evaluated
     # outside-in (tightest cutoff last):
@@ -464,19 +471,22 @@ def lk_isotropic_pair(
     direction, and multiplied by the count-pair weight.
 
     See ``tmol/score/ljlk/potentials/lk_isotropic.hh`` for the C++
-    reference. The close-range cpoly runs between
-    ``cpoly_close_dmin = sqrt(max((sigma*0.89)^2 - 1.45, 0.01))`` and
-    ``cpoly_close_dmax = sqrt((sigma*0.89)^2 + 1.05)``; below
+    reference. ``d_min = sigma * 0.89``, raised to 4.2 A for
+    carbon-carbon pairs (upstream #393). The close-range cpoly knots snap
+    to etable bins 1/20 A^2 apart (``n = floor(20 * d_min^2)``,
+    ``cpoly_close_dmin = sqrt(max(0, n-29)/20)``,
+    ``cpoly_close_dmax = sqrt(min(n+21, 405)/20)``); below
     ``cpoly_close_dmin`` the LK contribution is clamped to the plateau
-    value ``f_desolv(sigma*0.89)``. The far-range cpoly runs between
+    value ``f_desolv(d_min)``. The far-range cpoly runs between
     4.5 and 6.0 A and fades to zero.
     """
     # Shared across the two directions (sigma is symmetric in i/j).
-    sigma = lj_sigma(i_params, j_params, global_params)
+    sigma = settled(lj_sigma(i_params, j_params, global_params))
     cpoly_far_dmax = jnp.asarray(global_params.max_dis, dtype=dist.dtype)
-    cpoly_far_dmin = cpoly_far_dmax - jnp.asarray(
-        _FAR_FADE_WIDTH, dtype=dist.dtype
-    )
+    cpoly_far_dmin = cpoly_far_dmax - jnp.asarray(_FAR_FADE_WIDTH, dtype=dist.dtype)
+    # Carbon-carbon pair flag (upstream #393): both atoms are LK-carbon
+    # types (CH1/CH2/CH3/Caro). Symmetric, so shared between directions.
+    is_cc_pair = i_params.is_carbon_lk & j_params.is_carbon_lk
 
     V_ij = _lk_one_sided_with_fade(
         dist,
@@ -487,6 +497,7 @@ def lk_isotropic_pair(
         j_params.lk_volume,
         cpoly_far_dmax,
         cpoly_far_dmin,
+        is_cc_pair,
     )
     V_ji = _lk_one_sided_with_fade(
         dist,
@@ -497,6 +508,7 @@ def lk_isotropic_pair(
         i_params.lk_volume,
         cpoly_far_dmax,
         cpoly_far_dmin,
+        is_cc_pair,
     )
     V = V_ij + V_ji
 
@@ -504,10 +516,133 @@ def lk_isotropic_pair(
     return w * V
 
 
+# --------------------------------------------------------------------------- #
+# Both potentials from constants of the pair                                   #
+# --------------------------------------------------------------------------- #
+#
+# Everything above that does not depend on the distance follows from the types
+# of a pair and the bonds between its atoms. A caller that evaluates one list
+# of pairs many times computes it once, as these constants.
+
+
+def lj_constants(
+    bonded_path_length: jax.Array, i_params: Any, j_params: Any, global_params: Any
+) -> dict:
+    """What :func:`lj_atr_rep_at` reads of a pair: ``sigma``, ``epsilon`` times
+    the count-pair weight, and the fade to zero from ``fade_from`` on, whose
+    width is ``1 / fade_rate`` and whose value and slope at its start, the
+    slope over the width, are ``fade`` and ``fade_slope``."""
+    sigma = lj_sigma(i_params, j_params, global_params)
+    depth_product = i_params.lj_wdepth * j_params.lj_wdepth
+    has_depth = depth_product > 0
+    epsilon = jnp.where(has_depth, jnp.sqrt(jnp.where(has_depth, depth_product, 1.0)), 0.0)
+    epsilon = epsilon * connectivity_weight(bonded_path_length).astype(epsilon.dtype)
+    cut = jnp.asarray(global_params.max_dis, dtype=sigma.dtype)
+    start = cut - jnp.asarray(_FAR_FADE_WIDTH, dtype=sigma.dtype)
+    fade_from = jnp.where(sigma > start, jnp.minimum(sigma, cut - _LJ_CPOLY_DMIN_MAX_OFFSET), start)
+    V, dV = vdw_and_deriv(fade_from, sigma, epsilon)
+    return {
+        "sigma": sigma,
+        "epsilon": epsilon,
+        "fade_from": fade_from,
+        "fade_rate": 1.0 / (cut - fade_from),
+        "fade": V,
+        "fade_slope": dV * (cut - fade_from),
+    }
+
+
+def lj_atr_rep_at(dist: jax.Array, q: dict, global_params: Any) -> Tuple[jax.Array, jax.Array]:
+    """:func:`lj_atr_rep` at a positive distance from :func:`lj_constants`."""
+    sigma, epsilon = q["sigma"], q["epsilon"]
+    cut = jnp.asarray(global_params.max_dis, dtype=sigma.dtype)
+    # Closer than ``linear`` the energy continues along its tangent there.
+    linear = sigma * jnp.asarray(global_params.lj_dlin_sigma_factor, dtype=sigma.dtype)
+    at = jnp.where(dist > linear, dist, linear)
+    sd = sigma / at
+    sd2 = sd * sd
+    sd6 = sd2 * sd2 * sd2
+    sd12 = sd6 * sd6
+    V = epsilon * (sd12 - 2.0 * sd6)
+    tangent = V - 12.0 * epsilon * (sd12 - sd6) / at * (dist - at)
+    V = jnp.where(dist > linear, V, tangent)
+    fade = interpolate_to_zero_t(
+        (dist - q["fade_from"]) * q["fade_rate"], q["fade"], q["fade_slope"]
+    )
+    V = jnp.where(dist > q["fade_from"], fade, V)
+    below, beyond = dist < sigma, dist > cut
+    Vatr = jnp.where(beyond, 0.0, jnp.where(below, -epsilon, V))
+    Vrep = jnp.where(below & ~beyond, V + epsilon, 0.0)
+    return Vatr, Vrep
+
+
+def lk_constants(
+    sigma: jax.Array,
+    is_cc_pair: jax.Array,
+    directions: Sequence[Tuple[jax.Array, jax.Array, jax.Array, jax.Array]],
+    weight: jax.Array,
+    start: jax.Array,
+    cut: jax.Array,
+) -> dict:
+    """What :func:`lk_at` reads of a pair. ``directions`` holds the radius,
+    the free energy and the length of the atom that loses solvent and the
+    volume of the other, for each direction of the pair, and ``weight`` the
+    count-pair weight."""
+    d_min = sigma * 0.89
+    d_min = jnp.where(is_cc_pair, jnp.maximum(d_min, 4.2), d_min)
+    n_bin = jnp.floor(20.0 * d_min * d_min)
+    ramp_from = jnp.sqrt(jnp.maximum(n_bin - 29.0, 0.0) / 20.0)
+    ramp_to = jnp.sqrt(jnp.minimum(n_bin + 21.0, 405.0) / 20.0)
+    width = jnp.where(ramp_to > ramp_from, ramp_to - ramp_from, 1.0)
+    both = lambda values: weight * sum(values)
+    plateau = both(_f_desolv(d_min, *p) for p in directions)
+    end, far = (
+        [both(x) for x in zip(*(_f_desolv_and_deriv(d, *p) for p in directions))]
+        for d in (ramp_to, start)
+    )
+    slope = end[1] * width
+    q = {
+        "ramp_from": ramp_from,
+        "ramp_to": ramp_to,
+        "ramp_rate": 1.0 / width,
+        "plateau": plateau,
+        "ramp2": -slope - 3.0 * plateau + 3.0 * end[0],
+        "ramp3": slope + 2.0 * plateau - 2.0 * end[0],
+        "far": far[0],
+        "far_slope": far[1] * (cut - start),
+    }
+    for k, (radius, dgfree, length, volume) in enumerate(directions):
+        real = length != 0.0
+        length = jnp.where(real, length, 1.0)
+        scale = -volume * dgfree / (2.0 * _PI_POW_1P5 * length)
+        q[f"radius{k}"], q[f"rate{k}"] = radius, 1.0 / length
+        q[f"scale{k}"] = weight * jnp.where(real, scale, 0.0)
+    return q
+
+
+def lk_at(dist: jax.Array, q: dict, start: jax.Array, cut: jax.Array) -> jax.Array:
+    """Desolvation at a positive distance from :func:`lk_constants`, with the
+    regions of :func:`_lk_one_sided_with_fade`."""
+    bare = 0.0
+    for k in range(sum(name.startswith("rate") for name in q)):
+        z = (dist - q[f"radius{k}"]) * q[f"rate{k}"]
+        bare = bare + q[f"scale{k}"] * jnp.exp(-z * z)
+    t = (dist - q["ramp_from"]) * q["ramp_rate"]
+    ramp = q["plateau"] + t * t * (q["ramp2"] + t * q["ramp3"])
+    far = interpolate_to_zero_t((dist - start) / (cut - start), q["far"], q["far_slope"])
+    V = jnp.where(dist > q["ramp_from"], ramp, q["plateau"])
+    V = jnp.where(dist > q["ramp_to"], bare / (dist * dist), V)
+    V = jnp.where(dist > start, far, V)
+    return jnp.where(dist > cut, 0.0, V)
+
+
 __all__ = [
     "lj_sigma",
     "vdw",
     "vdw_and_deriv",
     "lj_atr_rep",
+    "lj_atr_rep_at",
+    "lj_constants",
+    "lk_at",
+    "lk_constants",
     "lk_isotropic_pair",
 ]

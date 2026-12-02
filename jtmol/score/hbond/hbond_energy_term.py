@@ -2,9 +2,9 @@
 
 Port of :class:`tmol.score.hbond.hbond_energy_term.HBondEnergyTerm` with
 a pure-JAX, vectorised inner kernel. The upstream implementation is a
-thin wrapper around a compiled CUDA / CPU tile-scoring kernel; here we
-evaluate every donor-acceptor pair in parallel using broadcasting and
-let XLA handle the blocking on-device.
+thin wrapper around a compiled CUDA / CPU tile-scoring kernel; here
+every donor-acceptor pair is evaluated in parallel using broadcasting, and
+XLA handles the blocking on-device.
 
 The evaluation strategy:
 
@@ -12,10 +12,10 @@ The evaluation strategy:
    :func:`jtmol.score.hbond.params.hbond_params_for_pose_stack`.
 2. For each pose, the donor atoms live in a ``[P, D]`` index array and
    the acceptor atoms in a ``[P, A]`` index array.
-3. The pair energies form a ``[P, D, A]`` grid. We gather all 5 atom
+3. The pair energies form a ``[P, D, A]`` grid. The kernel gathers all 5 atom
    coordinates (D, H, A, B, B0) per (pose, donor, acceptor) slot,
-   gather the matching polynomial / weight params by (donor_type,
-   acceptor_type), and call :func:`hbond_pair_V` once on the full grid.
+   gathers the matching polynomial / weight params by (donor_type,
+   acceptor_type), and calls :func:`hbond_pair_V` once on the full grid.
 4. Mask out "padding" pairs (either the donor index or the acceptor
    index is -1) and pairs whose A-H distance exceeds ``max_ah_dist``,
    then sum.
@@ -64,7 +64,9 @@ def _gather_xyz(coords_P: jnp.ndarray, atom_idx: jnp.ndarray) -> jnp.ndarray:
     return jnp.take_along_axis(coords_P, idx_bc, axis=1)
 
 
-def _pair_gather(table: jnp.ndarray, donor_type: jnp.ndarray, acceptor_type: jnp.ndarray) -> jnp.ndarray:
+def _pair_gather(
+    table: jnp.ndarray, donor_type: jnp.ndarray, acceptor_type: jnp.ndarray
+) -> jnp.ndarray:
     """Outer-product gather from a ``[n_don_types, n_acc_types, ...]`` table.
 
     ``donor_type`` is ``[P, D]`` and ``acceptor_type`` is ``[P, A]``;
@@ -82,9 +84,7 @@ def _pair_gather(table: jnp.ndarray, donor_type: jnp.ndarray, acceptor_type: jnp
 # ---------------------------------------------------------------------- #
 
 
-def hbond_pose_scores(
-    coords: jnp.ndarray, params: HBondParams
-) -> jnp.ndarray:
+def hbond_pose_scores(coords: jnp.ndarray, params: HBondParams) -> jnp.ndarray:
     """Compute total hbond energy for each pose from raw coords.
 
     Parameters
@@ -132,9 +132,17 @@ def hbond_pose_scores(
 
     # Compute raw pair energy over the [P, D, A] grid.
     E_grid = hbond_pair_V(
-        D_g, H_g, A_g, B_g, B0_g,
-        hyb_grid, weight_grid,
-        ahdist_grid, ahd_grid, bah_grid, gp,
+        D_g,
+        H_g,
+        A_g,
+        B_g,
+        B0_g,
+        hyb_grid,
+        weight_grid,
+        ahdist_grid,
+        ahd_grid,
+        bah_grid,
+        gp,
     )
 
     # Padding + cutoff mask. Use the NaN-safe ``distance`` helper so the
@@ -203,9 +211,7 @@ class HBondEnergyTerm(EnergyTerm):
     # Setup.                                                             #
     # ------------------------------------------------------------------ #
 
-    def setup_for_pose_stack(
-        self, pose_stack: Any, pbt: Optional[Any] = None
-    ) -> HBondParams:
+    def setup_for_pose_stack(self, pose_stack: Any, pbt: Optional[Any] = None) -> HBondParams:
         """Build per-pose :class:`HBondParams` for ``pose_stack``.
 
         The returned pytree bundles donor/acceptor atom indices,
@@ -234,7 +240,7 @@ class HBondEnergyTerm(EnergyTerm):
         """Return ``{ScoreType.hbond: [n_poses]}`` unweighted energies.
 
         The ``coords_override`` argument replaces ``pose_stack.coords``
-        for this evaluation only — the block-type / donor-acceptor
+        for this evaluation only - the block-type / donor-acceptor
         metadata in ``term_state`` still reflects the underlying pose.
         This lets ``jax.grad`` trace straight through the coord array
         without reconstructing the :class:`PoseStack` pytree.

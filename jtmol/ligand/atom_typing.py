@@ -6,68 +6,51 @@ The classification logic is a faithful port of Rosetta's AtomTypeClassifier
 and atom names, including the polar-carbon modifier and the Rosetta hydrogen
 naming convention (H<bonded_element><count>).
 
-Self-contained port for jtmol: the upstream ``tmol.ligand.chemistry_tables``
-(DB-backed polar classes) and ``tmol.ligand.rdkit_mol`` (biotite round-trip
-source annotations) helpers are inlined below, so this module only needs
-RDKit. ``assign_atom_types_from_mol2`` is the MOL2 entry point.
+It shares its tables and the steps that agree with tmol 1.0.0's typing in
+:mod:`jtmol.ligand._atom_typing`, and differs in the classifiers that MOL2
+input needs. ``assign_atom_types_from_mol2`` is the MOL2 entry point.
 """
 
 import logging
 import math
 import re
-from dataclasses import dataclass, field
 from pathlib import Path
-from typing import NamedTuple
 
-import numpy as np
 from rdkit import Chem
-from rdkit.Chem import rdMolTransforms
+
+from jtmol.ligand._atom_typing import (
+    _CONJUGATING_ATOM_CLASSES,
+    HYB_AMIDE,
+    HYB_AROMATIC,
+    HYB_SP2,
+    HYB_SP3,
+    SPECIAL_BIARYL_PAIRS,
+    AtomTypeAssignment,
+    RosettaTypingState,
+    _elem_symbol,
+    _ensure_explicit_hydrogens,
+    _hyb_from_atom_and_subtype,
+    _is_rosetta_aromatic_ring,
+    _neighbor_counts,
+)
+from jtmol.ligand._atom_typing import _kekulize_tolerant as kekulize_tolerant
+from jtmol.ligand._chemistry_tables import _LEGACY_POLAR_CLASSES
+from jtmol.ligand._rdkit_mol import (
+    _SOURCE_KEKULE_PROP,
+    _SOURCE_SUBTYPE_PROP,
+)
+from jtmol.ligand._rdkit_mol import _source_carried_kekule as source_carried_kekule
+from jtmol.ligand._rdkit_mol import (
+    _source_has_aromatic_annotations as source_has_aromatic_annotations,
+)
+from jtmol.ligand._rdkit_mol import _source_subtype as source_subtype
 
 logger = logging.getLogger(__name__)
-
-
-# ---------------------------------------------------------------------------
-# Inlined from tmol.ligand.chemistry_tables / tmol.ligand.rdkit_mol
-# ---------------------------------------------------------------------------
-
-# Rosetta legacy polar atom classes (modify_polarC trigger set). Upstream
-# intersects this with the loaded parameter DB; every name here exists in the
-# generic potential, so the bare set is equivalent for the polar-C modifier.
-_LEGACY_POLAR_CLASSES = frozenset(
-    {
-        "Oat", "Oad", "Ohx", "Oal", "OG23", "OG2", "OG3",
-        "Nam", "Ngu1", "Ngu2", "NG22", "SG5", "PG3", "PG5",
-    }
-)
-
-_SOURCE_SUBTYPE_PROP = "_tmol_source_subtype"
-_SOURCE_KEKULE_PROP = "_tmol_source_kekule"
-_SOURCE_AROMATIC_PROP = "_tmol_source_aromatic"
 
 
 def get_polar_classes() -> frozenset:
     """Return the Rosetta legacy polar atom-class set."""
     return _LEGACY_POLAR_CLASSES
-
-
-def source_subtype(atom: Chem.Atom) -> str:
-    """Return the source mol2 atom-type subtype tag (``ar``/``2``/``pl3`` ...)."""
-    if atom.HasProp(_SOURCE_SUBTYPE_PROP):
-        return atom.GetProp(_SOURCE_SUBTYPE_PROP)
-    return ""
-
-
-def source_carried_kekule(mol: Chem.Mol) -> bool:
-    """True iff the source carried explicit Kekulé ring bond orders."""
-    return mol.HasProp(_SOURCE_KEKULE_PROP) and mol.GetProp(_SOURCE_KEKULE_PROP) == "1"
-
-
-def source_has_aromatic_annotations(mol: Chem.Mol) -> bool:
-    """True iff aromatic atom flags were provided by the source input."""
-    return (
-        mol.HasProp(_SOURCE_AROMATIC_PROP)
-        and mol.GetProp(_SOURCE_AROMATIC_PROP) == "1"
-    )
 
 
 def normalize_non_ring_aromatic_bonds(mol: Chem.Mol) -> None:
@@ -81,108 +64,17 @@ def normalize_non_ring_aromatic_bonds(mol: Chem.Mol) -> None:
     if not changed:
         return
     for atom in mol.GetAtoms():
-        if atom.GetIsAromatic() and not any(
-            b.GetIsAromatic() for b in atom.GetBonds()
-        ):
+        if atom.GetIsAromatic() and not any(b.GetIsAromatic() for b in atom.GetBonds()):
             atom.SetIsAromatic(False)
 
 
 # Rosetta hybridization convention (matches mol2genparams)
-HYB_SP = 1
-HYB_SP2 = 2
-HYB_SP3 = 3
-HYB_AMIDE = 8
-HYB_AROMATIC = 9
 
-ELEMENT_SYMBOLS = {
-    1: "H",
-    6: "C",
-    7: "N",
-    8: "O",
-    9: "F",
-    15: "P",
-    16: "S",
-    17: "Cl",
-    35: "Br",
-    53: "I",
-}
 
 # Rosetta Types.CONJUGATING_ACLASSES
-_CONJUGATING_ATOM_CLASSES = frozenset(
-    {
-        "CD",
-        "CD1",
-        "CD2",
-        "CR",
-        "CDp",
-        "CRp",
-        "Nad",
-        "Nin",
-        "Nim",
-        "Ngu1",
-        "Ngu2",
-        "NG2",
-        "NG21",
-        "NG22",
-        "Nad3",
-        "Ofu",
-        "OG2",
-        "Ssl",
-        "SG2",
-    }
-)
 
 # Map RDKit HybridizationType enum -> legacy OB integer convention
 # NOTE: Aromatic is handled separately (returns 9) via IsAromatic
-_HYB_MAP = {
-    Chem.HybridizationType.S: 3,
-    Chem.HybridizationType.SP: 1,
-    Chem.HybridizationType.SP2: 2,
-    Chem.HybridizationType.SP3: 3,
-    Chem.HybridizationType.SP3D: 3,
-    Chem.HybridizationType.SP3D2: 3,
-    Chem.HybridizationType.UNSPECIFIED: 3,
-    Chem.HybridizationType.OTHER: 3,
-}
-
-
-class AtomTypeAssignment(NamedTuple):
-    """Atom-type result for a single atom: name, type, element, and index."""
-
-    atom_name: str
-    atom_type: str
-    element: str
-    index: int
-
-
-@dataclass
-class RosettaTypingState:
-    """Precomputed state consumed by Rosetta-style classifiers."""
-
-    source_subtype_by_idx: dict[int, str]
-    hyb_by_idx: dict[int, int]
-    atms_aro: set[int] = field(default_factory=set)
-    atms_strained: set[int] = field(default_factory=set)
-    rings: list[tuple[int, ...]] = field(default_factory=list)
-    ring_membership_by_idx: dict[int, set[int]] = field(default_factory=dict)
-    neighbor_counts_by_idx: dict[int, tuple[int, int, int, int, int, int]] = field(
-        default_factory=dict
-    )
-
-
-def _elem_symbol(atomic_num: int) -> str:
-    """Return the element symbol for an atomic number.
-
-    Args:
-        atomic_num: Atomic number to convert.
-
-    Returns:
-        Element symbol string.
-    """
-    sym = ELEMENT_SYMBOLS.get(atomic_num)
-    if sym is not None:
-        return sym
-    return Chem.GetPeriodicTable().GetElementSymbol(atomic_num)
 
 
 def _is_hydrogen(atom: Chem.Atom) -> bool:
@@ -203,13 +95,13 @@ def sanitize_tolerant(mol: Chem.Mol) -> None:
     Some ligand inputs (e.g. guanidinium / amidine groups, fused
     heteroaromatics with mixed Kekulé/aromatic perception, formal-charge
     nitrogens) cannot be kekulized or pass RDKit's strict valence model
-    on first try. We retry with sanitization that skips KEKULIZE,
-    SETAROMATICITY, and PROPERTIES — preserving the incoming bond
+    on first try. They are retried with sanitization that skips KEKULIZE,
+    SETAROMATICITY, and PROPERTIES - preserving the incoming bond
     orders / aromaticity flags rather than dropping the mol on the floor.
 
     When the molecule carries explicit aromatic flags from the source
-    (see :func:`source_carried_kekule`), we skip ``SETAROMATICITY`` /
-    ``KEKULIZE`` from the start so RDKit's re-perception cannot
+    (see :func:`source_carried_kekule`), ``SETAROMATICITY`` /
+    ``KEKULIZE`` are skipped from the start so RDKit's re-perception cannot
     overwrite the source-supplied flags / Kekulé bond orders.
     """
     if source_carried_kekule(mol) or source_has_aromatic_annotations(mol):
@@ -248,122 +140,6 @@ def sanitize_tolerant(mol: Chem.Mol) -> None:
             ^ Chem.SANITIZE_PROPERTIES
         )
         Chem.SanitizeMol(mol, sanitizeOps=ops)
-
-
-_IS_STRAINED_RING_ATOM_PROP = "_tmol_is_strained_ring_atom"
-
-
-def _annotate_strained_ring_atoms(mol: Chem.Mol) -> None:
-    """Mark atoms in 3/4-membered rings for Rosetta-aligned CSQ typing."""
-    for atom in mol.GetAtoms():
-        atom.SetIntProp(_IS_STRAINED_RING_ATOM_PROP, 0)
-    for ring in mol.GetRingInfo().AtomRings():
-        if len(ring) <= 4:
-            for idx in ring:
-                mol.GetAtomWithIdx(idx).SetIntProp(_IS_STRAINED_RING_ATOM_PROP, 1)
-
-
-def _is_strained_ring_atom(atom: Chem.Atom) -> bool:
-    """Return whether an atom was annotated as a strained-ring member.
-
-    Args:
-        atom: Atom to inspect.
-
-    Returns:
-        ``True`` when the atom belongs to a 3/4-membered ring.
-    """
-    return atom.HasProp(_IS_STRAINED_RING_ATOM_PROP) and (
-        atom.GetIntProp(_IS_STRAINED_RING_ATOM_PROP) == 1
-    )
-
-
-def _hyb_from_atom_and_subtype(atom: Chem.Atom, subtype: str) -> int:
-    """Map subtype + atom perception to Rosetta-style hybridization code."""
-    s = subtype.lower()
-    # Rosetta Types.SPECIAL_HYBRIDS + observed Tripos/GAFF suffixes.
-    subtype_hyb_map = {
-        # Tripos/mol2
-        "ar": HYB_AROMATIC,
-        "aro": HYB_SP2,
-        "1": HYB_SP,
-        "2": HYB_SP2,
-        "3": HYB_SP3,
-        "4": HYB_SP3,
-        "am": HYB_AMIDE,
-        "pl3": HYB_SP2,
-        "cat": HYB_SP2,
-        "co2": HYB_SP2,
-        # Sulfur/P variants
-        "o": HYB_SP2,
-        "o2": 5,
-        "s.o2": 5,
-        # GAFF-like variants from Rosetta SPECIAL_HYBRIDS
-        "c": HYB_SP2,
-        "ca": HYB_AROMATIC,
-        "c1": HYB_SP,
-        "c2": HYB_SP2,
-        "c3": HYB_SP3,
-        "cc": HYB_SP2,
-        "cd": HYB_SP2,
-        "ce": HYB_SP2,
-        "cf": HYB_SP2,
-        "ch": HYB_SP,
-        "cg": HYB_SP,
-        "cp": HYB_SP2,
-        "cx": HYB_SP2,
-        "cy": HYB_SP3,
-        "cz": HYB_SP2,
-        "n": HYB_SP2,
-        "na": HYB_AROMATIC,
-        "nb": HYB_SP2,
-        "nc": HYB_SP2,
-        "nd": HYB_SP2,
-        "ne": HYB_SP2,
-        "nf": HYB_SP2,
-        "no": HYB_SP2,
-        "n1": HYB_SP,
-        "n2": HYB_SP2,
-        "n3": HYB_SP3,
-        "n4": HYB_SP3,
-        "n.4": HYB_SP3,
-        # Rosetta keeps nh as 0 and fills later.
-        "nh": 0,
-        "os": HYB_SP3,
-        "oh": HYB_SP3,
-        "s": HYB_SP3,
-        "ss": HYB_SP3,
-        "sh": HYB_SP3,
-        "s4": HYB_SP2,
-        "s6": 5,
-        "sy": 5,
-    }
-    if s in subtype_hyb_map:
-        return subtype_hyb_map[s]
-    if atom.GetIsAromatic():
-        return HYB_AROMATIC
-    return _HYB_MAP.get(atom.GetHybridization(), HYB_SP3)
-
-
-def _is_ring_planar(
-    mol: Chem.Mol, ring: tuple[int, ...], threshold: float = 1.0e-2
-) -> bool:
-    """Rosetta-like planarity gate for long aromatic rings."""
-    if mol.GetNumConformers() == 0:
-        return False
-    conf = mol.GetConformer()
-    coords = []
-    for idx in ring:
-        p = conf.GetAtomPosition(idx)
-        coords.append((float(p.x), float(p.y), float(p.z)))
-    n = len(coords)
-    if n < 3:
-        return False
-    xyz = np.asarray(coords, dtype=np.float64)
-    xyz -= np.mean(xyz, axis=0)
-    cov = np.cov(xyz, rowvar=False)
-    evals = np.linalg.eigvalsh(cov)
-    min_eval = float(np.min(evals))
-    return min_eval <= threshold
 
 
 def _assign_missing_hybridization(
@@ -465,51 +241,6 @@ def _assign_missing_hybridization(
         hyb_by_idx[idx] = HYB_SP2 if imp < 10.0 else HYB_SP3
 
 
-def _is_rosetta_aromatic_ring(
-    mol: Chem.Mol, ring: tuple[int, ...], hyb_by_idx: dict[int, int]
-) -> bool:
-    """Mirror Rosetta `classify_ring_type` aromatic eligibility."""
-    ring_size = len(ring)
-    if ring_size <= 4:
-        return False
-    if ring_size > 6:
-        return _is_ring_planar(mol, ring)
-
-    is_aro = True
-    nsp2_n = 0
-    nsp3 = 0
-    nsp3_os = 0
-    for idx in ring:
-        atom = mol.GetAtomWithIdx(idx)
-        hyb = hyb_by_idx[idx]
-        z = atom.GetAtomicNum()
-        if hyb == HYB_SP3:
-            nsp3 += 1
-            for bond in atom.GetBonds():
-                order = bond.GetBondTypeAsDouble()
-                if bond.GetIsAromatic() or order in (2.0, 4.0):
-                    continue
-                is_aro = False
-                break
-            if z in (8, 16):
-                nsp3_os += 1
-        elif hyb == HYB_SP2 and z == 7:
-            nsp2_n += 1
-
-        if ring_size == 5:
-            # Rosetta's 5-membered aromatic exception:
-            # one sp3 O/S ring atom or two sp2 nitrogens.
-            is_aro = (nsp3 == nsp3_os) or (nsp2_n == 2)
-
-    # Rosetta's 6-member "aromatic-like" rings are effectively all-sp2.
-    # Keeping this explicit avoids over-assigning aromaticity when RDKit
-    # carries aromatic bond flags on mixed sp2/sp3 fused systems.
-    if ring_size == 6 and nsp3 > 0:
-        return False
-
-    return is_aro
-
-
 def _build_rosetta_typing_state(mol: Chem.Mol) -> RosettaTypingState:
     """Construct Rosetta-like typing state consumed by all classifiers."""
     source_subtype_by_idx: dict[int, str] = {}
@@ -578,9 +309,7 @@ def _build_rosetta_typing_state(mol: Chem.Mol) -> RosettaTypingState:
     )
 
 
-def _state_for_atom(
-    atom: Chem.Atom, state: RosettaTypingState | None
-) -> RosettaTypingState:
+def _state_for_atom(atom: Chem.Atom, state: RosettaTypingState | None) -> RosettaTypingState:
     """Return typing state, lazily constructing one from atom ownership.
 
     Args:
@@ -595,29 +324,14 @@ def _state_for_atom(
     return _build_rosetta_typing_state(atom.GetOwningMol())
 
 
-def kekulize_tolerant(mol: Chem.Mol) -> None:
-    """Force Kekulé bond orders + clear aromatic flags, tolerant of failure.
-
-    Rosetta's atom-type classifier and the reference ``.tmol`` files use
-    Kekulé conventions (sp2 ``CD/CD1/CDp`` rather than aromatic
-    ``CR/CRp``; explicit ``DOUBLE``/``SINGLE`` ring bonds rather than
-    ``AROMATIC``). Aromaticity perception in RDKit's standard sanitize
-    flips them back, so we kekulize after every sanitize step.
-    """
-    try:
-        Chem.Kekulize(mol, clearAromaticFlags=True)
-    except (Chem.rdchem.KekulizeException, Chem.rdchem.AtomKekulizeException):
-        pass
-
-
 def should_kekulize_for_typing(mol: Chem.Mol) -> bool:
     """``True`` when this mol's rings should use Kekulé typing.
 
     Rosetta's mol2genparams takes atom types directly from the source
     mol2's atom-type column. mol2 files written with sp2 (``C.2``) want
     Kekulé / ``CD`` typing; SMILES sources and mol2 files with ``C.ar``
-    want aromatic / ``CR``. We can't recover the column itself, but we
-    can read a flag set when the source AtomArray carried explicit
+    want aromatic / ``CR``. The column itself is not recoverable; what is
+    read is a flag set when the source AtomArray carried explicit
     Kekulé bond orders (see :func:`source_carried_kekule`).
     """
     return source_carried_kekule(mol)
@@ -643,53 +357,13 @@ def _prepare_mol_for_typing(mol: Chem.Mol) -> Chem.Mol:
     Chem.GetSSSR(mol)
 
     if mol.GetNumConformers() > 0:
-        # We have conformers - assign stereochemistry from 3D geometry
+        # With conformers, assign stereochemistry from 3D geometry
         Chem.AssignStereochemistryFrom3D(mol)
     else:
         # No conformers - assign stereochemistry from available info (e.g. chiral tags, E/Z bonds)
         Chem.AssignStereochemistry(mol, cleanIt=True, force=True)
 
     return mol
-
-
-def _ensure_explicit_hydrogens(mol: Chem.Mol) -> Chem.Mol:
-    """Add explicit hydrogens when a Mol has none.
-
-    Rosetta's degree-based carbon typing assumes explicit H neighbors are
-    present; without them, saturated carbons can be misclassified as CD/CT.
-    Returns the (possibly new) mol so the caller can rebind.
-    """
-    if not any(a.GetAtomicNum() == 1 for a in mol.GetAtoms()):
-        # Only add coordinates if we have a conformer
-        mol = Chem.AddHs(mol, addCoords=mol.GetNumConformers() > 0)
-    return mol
-
-
-def _neighbor_counts(
-    atom: Chem.Atom, state: RosettaTypingState | None = None
-) -> tuple[int, int, int, int, int, int]:
-    """Return (nC, nH, nO, nN, nS, ntot) for neighbors of atom."""
-    if state is not None:
-        idx = atom.GetIdx()
-        if idx in state.neighbor_counts_by_idx:
-            return state.neighbor_counts_by_idx[idx]
-
-    nC = nH = nO = nN = nS = 0
-    ntot = 0
-    for nbr in atom.GetNeighbors():
-        z = nbr.GetAtomicNum()
-        ntot += 1
-        if z == 1:
-            nH += 1
-        elif z == 6:
-            nC += 1
-        elif z == 7:
-            nN += 1
-        elif z == 8:
-            nO += 1
-        elif z == 16:
-            nS += 1
-    return nC, nH, nO, nN, nS, ntot
 
 
 def _get_hyb(atom: Chem.Atom, state: RosettaTypingState | None = None) -> int:
@@ -707,9 +381,7 @@ def _get_hyb(atom: Chem.Atom, state: RosettaTypingState | None = None) -> int:
     return _hyb_from_atom_and_subtype(atom, source_subtype(atom))
 
 
-def _has_sp2_oxygen_neighbor(
-    atom: Chem.Atom, state: RosettaTypingState | None = None
-) -> bool:
+def _has_sp2_oxygen_neighbor(atom: Chem.Atom, state: RosettaTypingState | None = None) -> bool:
     """Rosetta amide proxy: carbon attached to any O(sp2) neighbor."""
     for bond in atom.GetBonds():
         nbr = bond.GetOtherAtom(atom)
@@ -719,13 +391,11 @@ def _has_sp2_oxygen_neighbor(
 
 
 # ---------------------------------------------------------------------------
-# Per-element classifiers — ported 1:1 from Rosetta AtomTypeClassifier
+# Per-element classifiers - ported 1:1 from Rosetta AtomTypeClassifier
 # ---------------------------------------------------------------------------
 
 
-def _classify_H(
-    atom: Chem.Atom, mol: Chem.Mol, state: RosettaTypingState | None = None
-) -> str:
+def _classify_H(atom: Chem.Atom, mol: Chem.Mol, state: RosettaTypingState | None = None) -> str:
     """Classify hydrogen atom type from its bonded heavy atom.
 
     Args:
@@ -752,9 +422,7 @@ def _classify_H(
     return "HG"
 
 
-def _classify_C(
-    atom: Chem.Atom, mol: Chem.Mol, state: RosettaTypingState | None = None
-) -> str:
+def _classify_C(atom: Chem.Atom, mol: Chem.Mol, state: RosettaTypingState | None = None) -> str:
     """Classify carbon atom type using Rosetta-like rules.
 
     Args:
@@ -779,7 +447,7 @@ def _classify_C(
     if sub == "ar":
         prefix = "CR"
     elif sub:
-        # Source explicit non-``.ar`` subtype — never treat as aromatic
+        # Source explicit non-``.ar`` subtype - never treat as aromatic
         # for typing purposes, even if RDKit perceived the ring as
         # aromatic.
         if atom.GetChiralTag() != Chem.ChiralType.CHI_UNSPECIFIED:
@@ -849,13 +517,7 @@ def _classify_N_hetero(
     if hyb in (2, 8, 9):
         # DUD/reference parity: ring-conjugated tertiary N.pl3/N.am sites
         # with one+ N neighbor and no hydrogens are Nim-like.
-        if (
-            sub in {"pl3", "am"}
-            and nH == 0
-            and nN >= 1
-            and nC <= 2
-            and _in_5_or_6_ring()
-        ):
+        if sub in {"pl3", "am"} and nH == 0 and nN >= 1 and nC <= 2 and _in_5_or_6_ring():
             return "Nim"
         # Reference parity: aromatic 5/6-ring tertiary N(=C)-N motifs with
         # subtype ``N.2`` are Nim-like rather than Nad3.
@@ -937,8 +599,8 @@ def _classify_N_sp2(
         return "Ngu1" if nH == 1 else "NG2"
 
     if nC == 2 and nCaro >= 1:
-        # Pyrrole-type N-H sits in a Hückel-aromatic 5-ring. We must
-        # use Rosetta-like aromatic ring membership from typing state.
+        # Pyrrole-type N-H sits in a Hückel-aromatic 5-ring. This needs
+        # the Rosetta-like aromatic ring membership from typing state.
         is_aro_ring_n = atom.GetIdx() in state.atms_aro
         if nH == 1 and is_aro_ring_n:
             return "Nin"
@@ -956,9 +618,7 @@ def _classify_N_sp2(
     return "NG21" if nH == 1 else "NG22"
 
 
-def _classify_N(
-    atom: Chem.Atom, mol: Chem.Mol, state: RosettaTypingState | None = None
-) -> str:
+def _classify_N(atom: Chem.Atom, mol: Chem.Mol, state: RosettaTypingState | None = None) -> str:
     """Classify nitrogen atom type using Rosetta-like rules.
 
     Args:
@@ -1049,9 +709,7 @@ def _classify_O_no_carbon(
     return "OG2"
 
 
-def _classify_O_sp2(
-    atom: Chem.Atom, nC: int, state: RosettaTypingState | None = None
-) -> str:
+def _classify_O_sp2(atom: Chem.Atom, nC: int, state: RosettaTypingState | None = None) -> str:
     """Classify sp2 oxygen bonded to at least one carbon."""
     state = _state_for_atom(atom, state)
     if nC == 2:
@@ -1089,9 +747,7 @@ def _classify_O_sp2(
     return "OG2"
 
 
-def _classify_O(
-    atom: Chem.Atom, mol: Chem.Mol, state: RosettaTypingState | None = None
-) -> str:
+def _classify_O(atom: Chem.Atom, mol: Chem.Mol, state: RosettaTypingState | None = None) -> str:
     """Classify oxygen atom type using Rosetta-like rules.
 
     Args:
@@ -1115,7 +771,7 @@ def _classify_O(
 
     # Source-mol2 ``O.2`` forces the sp2 branch even when the neighbour
     # carbon is aromatic. Rosetta's mol2genparams reads CR/CD and
-    # Oal/Ohx straight from the source column; our phenolic-OH
+    # Oal/Ohx straight from the source column; the phenolic-OH
     # short-circuit is a heuristic that only applies when the source
     # didn't already say sp2.
     if sub != "2" and ntot == 2 and nH >= 1 and nC == 1:
@@ -1154,7 +810,7 @@ def _classify_O(
         return "OG3"
 
     if hyb == 2 or hyb == 9:
-        # Treat aromatic-perceived Os (hyb=9) the same as sp2 — RDKit
+        # Treat aromatic-perceived Os (hyb=9) the same as sp2 - RDKit
         # often marks carboxylate / nitro / heterocyclic oxygens
         # aromatic when their lone pair conjugates into a ring, but the
         # Rosetta classifier wants the Oat / Oal / Oad distinction
@@ -1164,9 +820,7 @@ def _classify_O(
     return "OG2"
 
 
-def _classify_S(
-    atom: Chem.Atom, mol: Chem.Mol, state: RosettaTypingState | None = None
-) -> str:
+def _classify_S(atom: Chem.Atom, mol: Chem.Mol, state: RosettaTypingState | None = None) -> str:
     """Classify sulfur atom type using Rosetta-like rules.
 
     Args:
@@ -1189,9 +843,7 @@ def _classify_S(
         return "SG5" if _get_hyb(atom, state) == 5 else "SG3"
 
 
-def _classify_P(
-    atom: Chem.Atom, mol: Chem.Mol, state: RosettaTypingState | None = None
-) -> str:
+def _classify_P(atom: Chem.Atom, mol: Chem.Mol, state: RosettaTypingState | None = None) -> str:
     """Classify phosphorus atom type from Rosetta hybridization code.
 
     Args:
@@ -1233,7 +885,7 @@ def _classify_halogen(
 
 
 # ---------------------------------------------------------------------------
-# modify_polarC — post-classification pass matching Rosetta exactly
+# modify_polarC - post-classification pass matching Rosetta exactly
 # ---------------------------------------------------------------------------
 
 
@@ -1280,7 +932,7 @@ def _modify_polar_c(
 
 
 # ---------------------------------------------------------------------------
-# Ring-based nitrogen correction — matching Rosetta post-classification
+# Ring-based nitrogen correction - matching Rosetta post-classification
 # ---------------------------------------------------------------------------
 
 
@@ -1355,47 +1007,41 @@ def _correct_amide_bond_orders(
             bond.SetIsAromatic(False)
 
 
-def _bond_is_planar(mol: Chem.Mol, i: int, j: int, cutoff_deg: float = 40.0) -> bool:
-    """Rosetta-like planarity check around a bond.
+# Rosetta search_special_biaryl_ring special_biaryl_to_ring: ordered (a2, a3) class
+# pairs, a2 a non-ring atom bonded to aromatic ring atom a1 and a3 a further
+# neighbour of a2. A match (with a3 connected on) makes a1-a2 a rotatable pivot.
 
-    Mirrors SetupTopology.is_planar usage as a secondary gate for promoting
-    conjugated single bonds.
+
+def _find_special_biaryl_pivots(
+    mol: Chem.Mol,
+    atype_by_idx: dict[int, str],
+    aromatic_atoms: set[int],
+    ring_membership: dict[int, set[int]],
+) -> set[frozenset[int]]:
+    """Ring-to-functional-group pivot bonds, as Rosetta search_special_biaryl_ring.
+
+    Pivots stay rotatable and are never conjugated.
     """
-    if mol.GetNumConformers() == 0:
-        return True
-    conf = mol.GetConformer()
-    ai = mol.GetAtomWithIdx(i)
-    aj = mol.GetAtomWithIdx(j)
-    ni = [
-        n.GetIdx()
-        for n in ai.GetNeighbors()
-        if n.GetIdx() != j and n.GetAtomicNum() != 1
-    ]
-    nj = [
-        n.GetIdx()
-        for n in aj.GetNeighbors()
-        if n.GetIdx() != i and n.GetAtomicNum() != 1
-    ]
-    if not ni or not nj:
-        return True
-
-    def _is_near_planar(phi: float) -> bool:
-        """Return whether a dihedral angle is within planar cutoff."""
-        a = abs(phi)
-        delta = min(abs(a), abs(180.0 - a))
-        return delta <= cutoff_deg
-
-    for a in ni:
-        for b in nj:
-            try:
-                phi = rdMolTransforms.GetDihedralDeg(
-                    conf, int(a), int(i), int(j), int(b)
-                )
-            except Exception:
+    pivots: set[frozenset[int]] = set()
+    for a1 in aromatic_atoms:
+        for nb2 in mol.GetAtomWithIdx(a1).GetNeighbors():
+            a2 = nb2.GetIdx()
+            if ring_membership.get(a1, set()) & ring_membership.get(a2, set()):
                 continue
-            if _is_near_planar(phi):
-                return True
-    return False
+            a2c = atype_by_idx.get(a2)
+            special = False
+            further_connected = False
+            for nb3 in nb2.GetNeighbors():
+                a3 = nb3.GetIdx()
+                if a3 == a1:
+                    continue
+                if (a2c, atype_by_idx.get(a3)) in SPECIAL_BIARYL_PAIRS:
+                    special = True
+                if nb3.GetDegree() > 1:
+                    further_connected = True
+            if special and further_connected:
+                pivots.add(frozenset((a1, a2)))
+    return pivots
 
 
 def _correct_conjugated_single_bond_orders(  # noqa: C901
@@ -1409,6 +1055,9 @@ def _correct_conjugated_single_bond_orders(  # noqa: C901
     assign_bond_conjugation: single + conjugated => output bond order 2.
     """
     type_by_idx = {a.index: a.atom_type for a in assignments}
+    pivots = _find_special_biaryl_pivots(
+        mol, type_by_idx, state.atms_aro, state.ring_membership_by_idx
+    )
 
     def _is_aromatic_ring(ring: tuple[int, ...]) -> bool:
         """Return whether all atoms in a ring are aromatic-classified."""
@@ -1491,11 +1140,13 @@ def _correct_conjugated_single_bond_orders(  # noqa: C901
             continue
 
         # Rosetta biaryl/special pivots: avoid forcing conjugation across
-        # ring-to-ring aromatic junctions except the ring(N=C)-N-H exception.
+        # ring-to-ring aromatic junctions or ring-to-group pivots, except the
+        # ring(N=C)-N-H exception.
         if not shared_ring_ids and (i in state.atms_aro or j in state.atms_aro):
             i_in_ring = bool(state.ring_membership_by_idx.get(i, set()))
             j_in_ring = bool(state.ring_membership_by_idx.get(j, set()))
-            if i_in_ring and j_in_ring and not _is_ring_ncnh(i, j):
+            pivot = (i_in_ring and j_in_ring) or frozenset((i, j)) in pivots
+            if pivot and not _is_ring_ncnh(i, j):
                 continue
 
         bond.SetBondType(Chem.BondType.DOUBLE)
@@ -1508,8 +1159,8 @@ def _correct_conjugated_single_bond_orders(  # noqa: C901
 
 
 def assign_tmol_atom_types(
-    mol: Chem.Mol, return_state: bool = False
-) -> "list[AtomTypeAssignment] | tuple[list[AtomTypeAssignment], RosettaTypingState]":
+    mol: Chem.Mol,
+) -> list[AtomTypeAssignment]:
     """Assign Rosetta generic_potential atom types to each atom in a Mol.
 
     Follows the exact classification logic from Rosetta's AtomTypeClassifier
@@ -1566,7 +1217,7 @@ def assign_tmol_atom_types(
     # Build heavy atom index->element mapping for hydrogen naming
     heavy_elem_by_idx = {idx: _elem_symbol(z) for idx, _, _, z in heavy_assignments}
 
-    # Pass 2: name hydrogens as H<bonded_heavy_element><count> — matches
+    # Pass 2: name hydrogens as H<bonded_heavy_element><count> - matches
     # Rosetta mol2genparams's classic naming. Note that some other
     # ground-truth sources (e.g. Frank's .tmol files) use sequential
     # H1/H2/... naming instead; the chemistry tests collapse this via
@@ -1613,12 +1264,6 @@ def assign_tmol_atom_types(
     # Pass 6: Rosetta conjugation bond-order output correction
     _correct_conjugated_single_bond_orders(assignments, mol, state)
 
-    if return_state:
-        # `state` (rings / hybridization / aromatic / strained sets) is keyed by
-        # the same atom indices as `assignments`, which callers already align to
-        # the molecule passed in here. Exposing it lets the chi-topology
-        # classifier reuse this perception instead of recomputing it.
-        return assignments, state
     return assignments
 
 
@@ -1634,8 +1279,8 @@ def _mol2_guessed_atom_ids(mol2_text: str) -> set[int]:
     atom types under a ``@<TRIPOS>SET ... UNK_ATOMS`` block (e.g. the raw
     DUD ligand mol2s carry "Atom types guessed for these atoms"). Those
     columns are unreliable -- trusting ``C.2`` for an atom RDKit perceives
-    as aromatic mis-types the whole ring -- so we skip the source subtype
-    for these atoms and let RDKit's aromatic perception drive typing.
+    as aromatic mis-types the whole ring -- so the source subtype is skipped
+    for these atoms and RDKit's aromatic perception drives typing.
     """
     lines = mol2_text.splitlines()
     guessed: set[int] = set()
@@ -1673,7 +1318,7 @@ def read_mol2_for_typing(mol2_path: str | Path) -> Chem.Mol:
 
     MOL2 supplies explicit 3D coords, explicit bonds, explicit hydrogens and
     Tripos atom subtypes, so no bond perception / H addition / embedding is
-    needed. We stamp the Tripos subtype on each atom *unless* the file flags
+    needed. The Tripos subtype is stamped on each atom *unless* the file flags
     it as a guessed type (see :func:`_mol2_guessed_atom_ids`); curated
     subtypes (``C.ar``, ``N.am`` ...) then feed the classifier's subtype
     branches, while guessed columns defer to RDKit aromatic perception.
@@ -1695,14 +1340,12 @@ def read_mol2_for_typing(mol2_path: str | Path) -> Chem.Mol:
             atom.SetProp(_SOURCE_SUBTYPE_PROP, sub)
             stamped_subtype = True
 
-    # Only honor source Kekulé bond orders when we also trust the source's
-    # atom-type column. Forcing Kekulé typing suppresses RDKit's aromatic
-    # perception (sp2 CD rather than aromatic CR); for guessed-type files
-    # (no stamped subtypes) we defer entirely to RDKit perception instead.
+    # Source Kekulé bond orders are honored only when the source's
+    # atom-type column is trusted too. Forcing Kekulé typing suppresses
+    # RDKit's aromatic perception (sp2 CD rather than aromatic CR); for
+    # guessed-type files (no stamped subtypes) RDKit perception decides.
     if stamped_subtype and any(
-        bond.GetBondType() == Chem.BondType.DOUBLE
-        and not bond.GetIsAromatic()
-        and bond.IsInRing()
+        bond.GetBondType() == Chem.BondType.DOUBLE and not bond.GetIsAromatic() and bond.IsInRing()
         for bond in mol.GetBonds()
     ):
         mol.SetProp(_SOURCE_KEKULE_PROP, "1")

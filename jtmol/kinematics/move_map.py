@@ -1,365 +1,343 @@
-"""Move maps for minimization — JAX port.
+"""Move maps: which degrees of freedom a minimizer may change.
 
-This module is a JAX-native port of ``tmol.kinematics.move_map``. Upstream
-torch offers two largely independent objects:
+Port of ``tmol/kinematics/_move_map.py`` and of the minimizer-map kernel in
+``tmol/kinematics/compiled/compiled.impl.hh``.
 
-* :class:`CartesianMoveMap` — a thin wrapper around a per-atom Boolean
-  mask used when minimizing in Cartesian coordinate space. The
-  Cartesian ``min_fn`` pulls ``move_atom`` out and routes it to
-  :class:`CartesianSfxnNetwork` so that "frozen" atoms receive zero
-  gradient updates.
+:class:`CartesianMoveMap` selects atoms for Cartesian minimization.
+:class:`MoveMap` selects torsions, jumps and single atom degrees of freedom
+for kinematic minimization, and :class:`MinimizerMap` resolves it against a
+kinematic forest into one flag per degree of freedom.
 
-* :class:`MoveMap` — a full internal-coordinate move map over the
-  backbone (phi/psi/omega), sidechain (chi), and rigid-body jump DOFs
-  of a pose stack. Upstream this object is quite elaborate (dozens of
-  ``move_*`` / ``move_*_mask`` pairs, setter methods, a
-  :class:`MinimizerMap` that walks the KinForest to build a DOF mask
-  via a C++ op). For the JAX port we keep the *public contract*
-  (which DOFs can move) and drop the mask/setter plumbing — JAX
-  arrays are immutable and a functional ``to_dof_mask`` is all the
-  downstream minimizer actually consumes.
-
-Both classes are :func:`pytree_dataclass` so they flow cleanly through
-``jit`` / ``vmap`` / ``grad``. Array fields become leaves; ``PoseStack``
-/ ``KinForest`` references used in classmethods are never stored on the
-instance.
+A move map is set up before minimization and never traced, so its arrays are
+numpy arrays that the setters change in place, as upstream's do.
 """
 
 from __future__ import annotations
 
-from typing import Any, Optional
+from typing import Any, Optional, Union
 
 import attrs
-import jax.numpy as jnp
 import numpy as np
 
-from jtmol.types import Array, pytree_dataclass
+from .datatypes import BondDOFTypes, KinematicModuleData
 
-from .datatypes import KinForest, NodeType, BondDOFTypes
+n_movable_bond_dof_types = 4  # phi_p, theta, d, phi_c
+n_movable_jump_dof_types = 6  # RBx, RBy, RBz, RBdel_alpha, RBdel_beta, RBdel_gamma
 
-
-# ---------------------------------------------------------------------------
-# Cartesian move map
-# ---------------------------------------------------------------------------
+Selection = Union[np.ndarray, int]
 
 
-@pytree_dataclass
-@attrs.define(frozen=True, slots=False)
+@attrs.define
 class CartesianMoveMap:
-    """Move map for Cartesian-space minimization.
-
-    A light wrapper around a coordinate mask that can be passed as the
-    ``move_map`` argument to a Cartesian minimizer. The ``min_fn`` is
-    responsible for extracting :attr:`move_atom` and routing it to the
-    Cartesian scoring network; atoms where the mask is ``False`` should
-    receive zero gradient updates.
+    """Move map for Cartesian minimization.
 
     Args:
-        move_atom: ``bool[n_poses, max_n_atoms_per_pose]``. ``True``
-            means the atom is free to move.
+        coord_mask: ``bool[n_poses, max_n_atoms_per_pose]``, True for atoms
+            that are free to move. ``None`` frees every atom.
     """
 
-    move_atom: Array  # bool[n_poses, max_n_atoms_per_pose]
-
-    # ------------------------------------------------------------------
-    # Shape accessors
-    # ------------------------------------------------------------------
-
-    @property
-    def n_poses(self) -> int:
-        return int(self.move_atom.shape[0])
-
-    @property
-    def max_n_atoms(self) -> int:
-        return int(self.move_atom.shape[1])
-
-    # ------------------------------------------------------------------
-    # Classmethod constructors
-    # ------------------------------------------------------------------
-
-    @classmethod
-    def all_movable(cls, pose_stack: Any) -> "CartesianMoveMap":
-        """Every atom in ``pose_stack`` is free to move.
-
-        Produces a ``[n_poses, max_n_atoms_per_pose]`` all-True mask.
-        Padding atoms are left as ``True`` — the downstream Cartesian
-        minimizer already ignores padding via ``coords`` bookkeeping.
-        """
-        shape = (pose_stack.n_poses, pose_stack.max_n_atoms_per_pose)
-        return cls(move_atom=jnp.ones(shape, dtype=jnp.bool_))
-
-    @classmethod
-    def fix_backbone(
-        cls, pose_stack: Any, chem_db: Optional[Any] = None
-    ) -> "CartesianMoveMap":
-        """Backbone atoms (N/CA/C) are frozen, everything else moves.
-
-        Backbone identification is sourced from
-        :attr:`PackedBlockTypes.atom_is_backbone` which is a packed
-        ``bool[n_types, max_n_atoms_per_block]`` array populated at
-        :meth:`PackedBlockTypes.from_restypes` time. The ``chem_db``
-        argument is accepted for API parity with upstream but is not
-        needed — the per-block-type backbone mask is already resolved
-        inside the pose stack's packed block types.
-
-        The per-block backbone mask is scattered into the per-pose
-        contiguous coordinate layout using the pose stack's
-        ``block_coord_offset`` table.
-        """
-        pbt = pose_stack.packed_block_types
-
-        # [n_poses, max_n_atoms_per_pose] — True where atom should move.
-        n_poses = pose_stack.n_poses
-        max_n_atoms_per_pose = pose_stack.max_n_atoms_per_pose
-
-        # Build the mask on numpy then push to device. We avoid JAX
-        # scatter here because the whole thing is static-shape metadata.
-        bt_ind = np.asarray(pose_stack.block_type_ind)
-        bco = np.asarray(pose_stack.block_coord_offset)
-        atom_is_bb = np.asarray(pbt.atom_is_backbone)  # [n_types, max_n_atoms]
-        n_atoms = np.asarray(pbt.n_atoms)  # [n_types]
-
-        move = np.ones((n_poses, max_n_atoms_per_pose), dtype=np.bool_)
-
-        for p in range(n_poses):
-            for b in range(bt_ind.shape[1]):
-                bti = int(bt_ind[p, b])
-                if bti < 0:
-                    continue
-                n = int(n_atoms[bti])
-                start = int(bco[p, b])
-                bb_slice = atom_is_bb[bti, :n]
-                # Backbone atoms are frozen -> move=False.
-                move[p, start : start + n] = ~bb_slice
-
-        return cls(move_atom=jnp.asarray(move, dtype=jnp.bool_))
-
-    # ------------------------------------------------------------------
-    # DOF mask conversion
-    # ------------------------------------------------------------------
-
-    def to_dof_mask(self, kinforest: KinForest) -> Array:
-        """Flatten the Cartesian atom mask to a per-DOF mask.
-
-        Simplified port: returns a flat ``bool[N]`` mask aligned to
-        ``kinforest.id`` in kin-forest order. Because Cartesian
-        minimization treats every atom uniformly, we broadcast a single
-        Boolean per atom to cover all DOFs on that atom. Upstream
-        performs a more involved per-DOF resolution; here one bit per
-        node is sufficient because the Cartesian ``min_fn`` never
-        consults a per-DOF mask.
-        """
-        flat = jnp.reshape(self.move_atom, (-1,))
-        n = int(kinforest.id.shape[0])
-        # Pad / truncate to N so the minimizer gets the right shape.
-        size = int(flat.shape[0])
-        if size == n:
-            return flat.astype(jnp.bool_)
-        if size > n:
-            return flat[:n].astype(jnp.bool_)
-        pad = jnp.zeros((n - size,), dtype=jnp.bool_)
-        return jnp.concatenate([flat.astype(jnp.bool_), pad], axis=0)
+    coord_mask: Optional[np.ndarray] = None
 
 
-# ---------------------------------------------------------------------------
-# Full internal-coordinate move map
-# ---------------------------------------------------------------------------
-
-
-@pytree_dataclass
-@attrs.define(frozen=True, slots=False)
 class MoveMap:
-    """Internal-coordinate move map over a pose stack.
+    """Hierarchical internal-coordinate degrees of freedom for a pose stack.
 
-    The upstream object exposes a large menagerie of ``move_*`` and
-    ``move_*_mask`` tensors plus setter methods; for the JAX port we
-    keep the core "what's flexible" information:
+    Each setting comes as a value array and a mask array of the same shape;
+    the mask records that the value was set. The most specific setting that
+    was set wins: a single named torsion, then a single mainchain or
+    sidechain torsion, then all mainchain or sidechain torsions of a block,
+    then the ``move_all_*`` flags. Jumps resolve the same way from single
+    degree of freedom to whole jump to ``move_all_jumps``. Atom degrees of
+    freedom override everything else.
 
-    * :attr:`move_bb_phi` / :attr:`move_bb_psi` / :attr:`move_bb_omega`
-      — per-block backbone torsion flags,
-      ``bool[n_poses, max_n_blocks]``.
-    * :attr:`move_chi` — per-block per-chi side-chain flag,
-      ``bool[n_poses, max_n_blocks, max_n_chi]``.
-    * :attr:`move_jump_dofs` — per-jump six-DOF flag,
-      ``bool[n_poses, max_n_jumps, 6]``.
-
-    These five tensors are the minimum needed to drive the
-    :meth:`to_dof_mask` conversion that feeds the minimizer. Upstream
-    setter methods are not ported: JAX arrays are immutable, so callers
-    should construct a new :class:`MoveMap` using ``attrs.evolve`` (or
-    the ``replace`` helper below) rather than mutating in-place.
+    Root jumps are addressed by the block they land on and are separate from
+    numbered jumps, which are addressed by jump index.
     """
 
-    move_bb_phi: Array  # bool[n_poses, max_n_blocks]
-    move_bb_psi: Array  # bool[n_poses, max_n_blocks]
-    move_bb_omega: Array  # bool[n_poses, max_n_blocks]
-    move_chi: Array  # bool[n_poses, max_n_blocks, max_n_chi]
-    move_jump_dofs: Array  # bool[n_poses, max_n_jumps, 6]
+    def __init__(
+        self,
+        n_poses: int,
+        max_n_blocks: int,
+        max_n_named_torsions: int,
+        max_n_atoms_per_block: int,
+    ) -> None:
+        self.move_all_jumps = False
+        self.move_all_root_jumps = False
+        self.move_all_mc = False
+        self.move_all_sc = False
+        self.move_all_named_torsions = False
+        # also free the bond length and angles of every free torsion's atom
+        self.non_ideal = False
 
-    # ------------------------------------------------------------------
-    # Shape accessors
-    # ------------------------------------------------------------------
+        def pair(name, *shape):
+            for suffix in ("", "_mask"):
+                setattr(
+                    self,
+                    f"move_{name}{suffix}",
+                    np.zeros((n_poses, max_n_blocks) + shape, dtype=bool),
+                )
+
+        # every torsion of a class, per block; jumps are indexed like blocks
+        for name in ("jumps", "root_jumps", "mcs", "scs", "named_torsions"):
+            pair(name)
+        # one torsion of a class, per block
+        for name in ("mc", "sc", "named_torsion"):
+            pair(name, max_n_named_torsions)
+        # one degree of freedom
+        pair("jump_dof", n_movable_jump_dof_types)
+        pair("root_jump_dof", n_movable_jump_dof_types)
+        pair("atom_dof", max_n_atoms_per_block, n_movable_bond_dof_types)
+
+    @classmethod
+    def from_pose_stack(cls, ps: Any) -> "MoveMap":
+        """A move map sized for ``ps`` with all movement disabled."""
+        max_n_torsions = max(bt.n_torsions for bt in ps.packed_block_types.active_block_types)
+        return cls(ps.n_poses, ps.max_n_blocks, max_n_torsions, ps.max_n_atoms_per_block)
+
+    def _set(self, name: str, value: bool, *selection) -> None:
+        """Index with the leading selections that were given; set value and mask.
+
+        Selections follow numpy indexing: an int and ``None`` for the rest
+        addresses a whole pose, a full-shape boolean array as the first
+        selection addresses its True entries, and equal-length integer arrays
+        address individual entries.
+        """
+        index = tuple(s for s in selection if s is not None)
+        if len(index) not in (1, len(selection)):
+            raise ValueError("give the pose selection alone or every selection")
+        index = index[0] if len(index) == 1 else index
+        getattr(self, f"move_{name}")[index] = value
+        getattr(self, f"move_{name}_mask")[index] = True
+
+    def set_move_all_jump_dofs_for_jump(
+        self, pose_selection: Selection, jump_selection: Optional[Selection] = None, value: bool = True
+    ) -> None:  # fmt: skip
+        self._set("jumps", value, pose_selection, jump_selection)
+
+    def set_move_all_jump_dofs_for_root_jump(
+        self, pose_selection: Selection, root_jump_selection: Optional[Selection] = None, value: bool = True
+    ) -> None:  # fmt: skip
+        self._set("root_jumps", value, pose_selection, root_jump_selection)
+
+    def set_move_all_mc_tors_for_blocks(
+        self, pose_selection: Selection, block_selection: Optional[Selection] = None, value: bool = True
+    ) -> None:  # fmt: skip
+        self._set("mcs", value, pose_selection, block_selection)
+
+    def set_move_all_sc_tors_for_blocks(
+        self, pose_selection: Selection, block_selection: Optional[Selection] = None, value: bool = True
+    ) -> None:  # fmt: skip
+        self._set("scs", value, pose_selection, block_selection)
+
+    def set_move_all_named_torsions_for_blocks(
+        self, pose_selection: Selection, block_selection: Optional[Selection] = None, value: bool = True
+    ) -> None:  # fmt: skip
+        self._set("named_torsions", value, pose_selection, block_selection)
+
+    def set_move_mc_tor_for_blocks(
+        self,
+        pose_selection: Selection,
+        block_selection: Optional[Selection] = None,
+        tor_selection: Optional[Selection] = None,
+        value: bool = True,
+    ) -> None:
+        """``tor_selection`` counts among the block's mainchain torsions."""
+        self._set("mc", value, pose_selection, block_selection, tor_selection)
+
+    def set_move_sc_tor_for_blocks(
+        self,
+        pose_selection: Selection,
+        block_selection: Optional[Selection] = None,
+        dof_selection: Optional[Selection] = None,
+        value: bool = True,
+    ) -> None:
+        """``dof_selection`` counts among the block's sidechain torsions."""
+        self._set("sc", value, pose_selection, block_selection, dof_selection)
+
+    def set_move_named_torsion_for_blocks(
+        self,
+        pose_selection: Selection,
+        block_selection: Optional[Selection] = None,
+        tor_selection: Optional[Selection] = None,
+        value: bool = True,
+    ) -> None:
+        """``tor_selection`` indexes the block type's torsion list."""
+        self._set("named_torsion", value, pose_selection, block_selection, tor_selection)
+
+    def set_move_jump_dof_for_jumps(
+        self,
+        pose_selection: Selection,
+        jump_selection: Optional[Selection] = None,
+        dof_selection: Optional[Selection] = None,
+        value: bool = True,
+    ) -> None:
+        self._set("jump_dof", value, pose_selection, jump_selection, dof_selection)
+
+    def set_move_jump_dof_for_root_jumps(
+        self,
+        pose_selection: Selection,
+        root_jump_selection: Optional[Selection] = None,
+        dof_selection: Optional[Selection] = None,
+        value: bool = True,
+    ) -> None:
+        self._set("root_jump_dof", value, pose_selection, root_jump_selection, dof_selection)
+
+    def set_move_atom_dof_for_blocks(
+        self,
+        pose_selection: Selection,
+        block_selection: Optional[Selection] = None,
+        atom_selection: Optional[Selection] = None,
+        dof_selection: Optional[Selection] = None,
+        value: bool = True,
+    ) -> None:
+        """Set single bond degrees of freedom (phi_p, theta, d, phi_c) of atoms.
+
+        These settings override every torsion-level setting.
+        """
+        self._set("atom_dof", value, pose_selection, block_selection, atom_selection, dof_selection)
 
     @property
     def n_poses(self) -> int:
-        return int(self.move_bb_phi.shape[0])
-
-    @property
-    def max_n_blocks(self) -> int:
-        return int(self.move_bb_phi.shape[1])
-
-    @property
-    def max_n_chi(self) -> int:
-        return int(self.move_chi.shape[2])
+        return self.move_jumps.shape[0]
 
     @property
     def max_n_jumps(self) -> int:
-        return int(self.move_jump_dofs.shape[1])
+        return self.move_jumps.shape[1]
 
-    # ------------------------------------------------------------------
-    # Classmethod constructors
-    # ------------------------------------------------------------------
+    @property
+    def max_n_blocks(self) -> int:
+        return self.move_mcs.shape[1]
 
-    @classmethod
-    def _shapes_from_pose_stack(cls, pose_stack: Any) -> tuple:
-        """Derive ``(n_poses, max_n_blocks, max_n_chi, max_n_jumps)``.
+    @property
+    def max_n_named_torsions(self) -> int:
+        return self.move_named_torsion.shape[2]
 
-        ``max_n_chi`` is read off ``packed_block_types`` if available
-        (some packed-block-types implementations expose it directly,
-        others keep it on ``max_n_torsions``); when neither is present
-        we fall back to a conservative default of 4.
+    @property
+    def max_n_atoms_per_block(self) -> int:
+        return self.move_atom_dof.shape[2]
 
-        ``max_n_jumps`` likewise is pulled from the pose stack if
-        available, falling back to ``max_n_blocks - 1`` (the looser
-        upper bound of one jump per non-root block) otherwise.
-        """
-        n_poses = pose_stack.n_poses
-        max_n_blocks = pose_stack.max_n_blocks
+    def __eq__(self, other) -> bool:
+        if not isinstance(other, MoveMap):
+            return NotImplemented
+        return all(np.array_equal(v, getattr(other, k)) for k, v in vars(self).items())
 
-        pbt = pose_stack.packed_block_types
-        max_n_chi = getattr(pbt, "max_n_chi", None)
-        if max_n_chi is None:
-            max_n_chi = getattr(pbt, "max_n_torsions", None)
-        if max_n_chi is None:
-            max_n_chi = 4
-        max_n_chi = int(max_n_chi)
-
-        max_n_jumps = getattr(pose_stack, "max_n_jumps", None)
-        if max_n_jumps is None:
-            max_n_jumps = max(1, max_n_blocks - 1)
-        max_n_jumps = int(max_n_jumps)
-
-        return n_poses, max_n_blocks, max_n_chi, max_n_jumps
-
-    @classmethod
-    def all_movable(cls, pose_stack: Any) -> "MoveMap":
-        """Every backbone torsion, every chi, every jump DOF is free."""
-        n_poses, max_n_blocks, max_n_chi, max_n_jumps = cls._shapes_from_pose_stack(
-            pose_stack
-        )
-        t2 = (n_poses, max_n_blocks)
-        return cls(
-            move_bb_phi=jnp.ones(t2, dtype=jnp.bool_),
-            move_bb_psi=jnp.ones(t2, dtype=jnp.bool_),
-            move_bb_omega=jnp.ones(t2, dtype=jnp.bool_),
-            move_chi=jnp.ones((n_poses, max_n_blocks, max_n_chi), dtype=jnp.bool_),
-            move_jump_dofs=jnp.ones(
-                (n_poses, max_n_jumps, 6), dtype=jnp.bool_
-            ),
-        )
-
-    @classmethod
-    def only_sidechains(cls, pose_stack: Any) -> "MoveMap":
-        """Chi torsions are free; backbone and jumps are fixed."""
-        n_poses, max_n_blocks, max_n_chi, max_n_jumps = cls._shapes_from_pose_stack(
-            pose_stack
-        )
-        t2 = (n_poses, max_n_blocks)
-        return cls(
-            move_bb_phi=jnp.zeros(t2, dtype=jnp.bool_),
-            move_bb_psi=jnp.zeros(t2, dtype=jnp.bool_),
-            move_bb_omega=jnp.zeros(t2, dtype=jnp.bool_),
-            move_chi=jnp.ones((n_poses, max_n_blocks, max_n_chi), dtype=jnp.bool_),
-            move_jump_dofs=jnp.zeros(
-                (n_poses, max_n_jumps, 6), dtype=jnp.bool_
-            ),
-        )
-
-    # ------------------------------------------------------------------
-    # Functional mutation helper
-    # ------------------------------------------------------------------
-
-    def replace(self, **updates) -> "MoveMap":
-        """Return a new :class:`MoveMap` with the given fields updated."""
-        return attrs.evolve(self, **updates)
-
-    # ------------------------------------------------------------------
-    # DOF mask conversion
-    # ------------------------------------------------------------------
-
-    def to_dof_mask(self, kinforest: KinForest) -> Array:
-        """Convert the move map to a per-DOF Boolean mask.
-
-        Simplified port: upstream builds the mask via a dedicated C++
-        op (``minimizer_map_from_movemap``) that walks the kin forest,
-        correlates each node with the right pose/block/torsion, and
-        resolves named torsions to their contributing bond DOFs. The
-        JAX port instead returns a coarse mask with the following
-        behaviour:
-
-        * Root node: all six DOFs frozen (the root never moves).
-        * Jump nodes: all six DOFs free if *any* jump DOF in the move
-          map is free; this matches the common case where jump DOFs are
-          either all-on or all-off per experiment.
-        * Bond nodes: the torsion component (``phi_c`` — index 3 in
-          :class:`BondDOFTypes`) is enabled when any chi or backbone
-          flag in the move map is True; bond length / improper angle
-          DOFs are left fixed (``non_ideal=False`` upstream).
-
-        The resulting mask is ``bool[N, 9]`` where ``N`` is the number
-        of nodes in ``kinforest``. Callers that need a flat ``bool[N]``
-        can :func:`jnp.any`-reduce the last axis.
-
-        Document: this is a simplified port. A full port will need the
-        upstream-style per-torsion DOF mapping (via ``uaid_for_torsion``
-        and related block-type metadata). The TODO-hook is preserved in
-        the scan_ordering module.
-        """
-        n = int(kinforest.id.shape[0])
-        mask = np.zeros((n, 9), dtype=np.bool_)
-
-        doftype = np.asarray(kinforest.doftype)
-
-        # Aggregate "any-bb-or-chi" per-node. We don't know which node
-        # belongs to which block in this simplified port, so the policy
-        # is: if the move map says any torsion is free *anywhere*, we
-        # unlock the torsion DOF on every bond node. Downstream code
-        # that cares about precision should reach for the full upstream
-        # mapping.
-        any_bb = bool(
-            jnp.any(self.move_bb_phi)
-            or jnp.any(self.move_bb_psi)
-            or jnp.any(self.move_bb_omega)
-        )
-        any_chi = bool(jnp.any(self.move_chi))
-        any_torsion = any_bb or any_chi
-
-        any_jump = bool(jnp.any(self.move_jump_dofs))
-
-        bond_rows = doftype == int(NodeType.bond)
-        jump_rows = doftype == int(NodeType.jump)
-
-        if any_torsion:
-            # Enable the phi_c (torsion) component on every bond node.
-            mask[bond_rows, int(BondDOFTypes.phi_c)] = True
-
-        if any_jump:
-            mask[jump_rows, :6] = True
-
-        return jnp.asarray(mask, dtype=jnp.bool_)
+    __hash__ = None
 
 
-__all__ = [
-    "CartesianMoveMap",
-    "MoveMap",
-]
+def _first(value, mask, fallback):
+    """Resolve a settings hierarchy: the first (value, mask) pair that is set."""
+    for v, m in zip(value, mask):
+        if m:
+            return bool(v)
+    return fallback
+
+
+class MinimizerMap:
+    """Per-degree-of-freedom movement mask of a kinematic forest.
+
+    ``dof_mask`` is ``bool[n_nodes, 9]`` in the node order of ``kmd.forest``.
+
+    A named torsion a-b-c-d is carried by the ``phi_c`` of whichever of b and
+    c is the child of the other in the forest. A torsion whose central bond
+    is not an edge of the forest, as at the cut of a cyclic polymer, has no
+    degree of freedom and is skipped.
+    """
+
+    def __init__(self, pose_stack: Any, kmd: KinematicModuleData, mm: MoveMap) -> None:
+        node_id = np.asarray(kmd.forest.id)
+        parent = np.asarray(kmd.forest.parent)
+        bti = np.asarray(pose_stack.block_type_ind)
+        offset = np.asarray(pose_stack.block_coord_offset)
+        irc = np.asarray(pose_stack.inter_residue_connections)
+        block_types = pose_stack.packed_block_types.active_block_types
+        n_poses, n_blocks = bti.shape
+        max_n_atoms = pose_stack.max_n_atoms_per_pose
+        phi_c = int(BondDOFTypes.phi_c)
+
+        node_of = np.full(n_poses * max_n_atoms, -1, dtype=np.int64)
+        node_of[node_id[1:]] = np.arange(1, len(node_id))
+        by_atom = np.zeros((n_poses * max_n_atoms, 9), dtype=bool)
+
+        def resolve(p, b, uaid):
+            """Node of an atom named relative to block ``b``, or -1."""
+            atom, conn, bond_sep = (int(v) for v in uaid)
+            if atom < 0:
+                if conn < 0:
+                    return -1
+                b, other_conn = irc[p, b, conn]
+                if b < 0 or bti[p, b] < 0:
+                    return -1
+                atom = block_types[bti[p, b]].atom_downstream_of_conn[other_conn, bond_sep]
+            return node_of[p * max_n_atoms + offset[p, b] + atom]
+
+        # Plain Python loop over blocks and torsions.
+        for p, b in zip(*np.nonzero(bti >= 0)):
+            bt = block_types[bti[p, b]]
+            for tor in range(bt.n_torsions):
+                at2 = resolve(p, b, bt.ordered_torsions[tor][1])
+                at3 = resolve(p, b, bt.ordered_torsions[tor][2])
+                if at2 < 0 or at3 < 0:
+                    continue
+                if parent[at3] == at2:
+                    carrier = at3
+                elif parent[at2] == at3:
+                    carrier = at2
+                else:
+                    continue
+                which = bt.which_mcsc_torsion[tor]
+                kind, kinds, move_all = (
+                    ("mc", "mcs", mm.move_all_mc)
+                    if bt.is_torsion_mc[tor]
+                    else ("sc", "scs", mm.move_all_sc)
+                )
+                setting = _first(
+                    (
+                        mm.move_named_torsion[p, b, tor],
+                        getattr(mm, f"move_{kind}")[p, b, which],
+                        getattr(mm, f"move_{kinds}")[p, b],
+                    ),
+                    (
+                        mm.move_named_torsion_mask[p, b, tor],
+                        getattr(mm, f"move_{kind}_mask")[p, b, which],
+                        getattr(mm, f"move_{kinds}_mask")[p, b],
+                    ),
+                    move_all or mm.move_all_named_torsions,
+                )
+                dofs = [phi_c, 0, 1, 2] if mm.non_ideal else [phi_c]
+                by_atom[node_id[carrier], dofs] = setting
+
+        def set_jump(atom, dof_value, dof_mask, jump_value, jump_mask, move_all):
+            for dof in range(n_movable_jump_dof_types):
+                by_atom[atom, dof] = _first(
+                    (dof_value[dof], jump_value), (dof_mask[dof], jump_mask), move_all
+                )
+
+        atom_for_jump = np.asarray(kmd.pose_stack_atom_for_jump)
+        for p, j in zip(*np.nonzero(atom_for_jump[:, :, 0] >= 0)):
+            b, atom = atom_for_jump[p, j]
+            set_jump(
+                p * max_n_atoms + offset[p, b] + atom,
+                mm.move_jump_dof[p, j], mm.move_jump_dof_mask[p, j],
+                mm.move_jumps[p, j], mm.move_jumps_mask[p, j],
+                mm.move_all_jumps,
+            )  # fmt: skip
+        atom_for_root_jump = np.asarray(kmd.pose_stack_atom_for_root_jump)
+        for p, b in zip(*np.nonzero(atom_for_root_jump >= 0)):
+            set_jump(
+                p * max_n_atoms + offset[p, b] + atom_for_root_jump[p, b],
+                mm.move_root_jump_dof[p, b], mm.move_root_jump_dof_mask[p, b],
+                mm.move_root_jumps[p, b], mm.move_root_jumps_mask[p, b],
+                mm.move_all_root_jumps,
+            )  # fmt: skip
+
+        for p, b, atom, dof in zip(*np.nonzero(mm.move_atom_dof_mask)):
+            if bti[p, b] >= 0 and atom < block_types[bti[p, b]].n_atoms:
+                by_atom[p * max_n_atoms + offset[p, b] + atom, dof] = mm.move_atom_dof[
+                    p, b, atom, dof
+                ]
+
+        self.dof_mask = by_atom[np.maximum(node_id, 0)] & ~np.asarray(kmd.keep_atom_fixed)
+        self.dof_mask[0] = False
+
+
+__all__ = ["CartesianMoveMap", "MinimizerMap", "MoveMap"]

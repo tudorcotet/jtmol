@@ -1,13 +1,13 @@
 """Generic harmonic bond-length + bond-angle sub-terms (jtmol extension).
 
-Asserts the two new :class:`GenBondedEnergyTerm` channels
+Asserts that the two :class:`GenBondedEnergyTerm` channels
 (:attr:`ScoreType.gen_bond_length`, :attr:`ScoreType.gen_bond_angle`):
 
 * fire (finite AND non-zero) on the cdk2 LG1 small-molecule ligand,
-  whose real/strained geometry differs from our single-bond-covalent-radii
+  whose real/strained geometry differs from the single-bond-covalent-radii
   ideals and ideal-hybridization angles, and
-* are exactly 0 on a canonical protein (1ubq) -- the generic-atom gate
-  keeps protein parity untouched, mirroring gen_torsions.
+* are exactly 0 on a canonical protein (1ubq), as gen_torsions is: the
+  generic-atom gate leaves protein energies unchanged.
 """
 
 from __future__ import annotations
@@ -15,7 +15,6 @@ from __future__ import annotations
 from pathlib import Path
 
 import numpy as np
-import pytest
 
 
 _DATA = Path(__file__).resolve().parent / "data" / "protein_ligand_test"
@@ -39,12 +38,7 @@ def _score_genbonded(ps):
 
 
 def test_ligand_bond_length_angle_nonzero() -> None:
-    try:
-        import biotite.structure.io.pdb as bpdb
-    except ImportError:  # pragma: no cover
-        pytest.skip("biotite not installed")
-    if not _PDB.exists() or not _TMOL.exists():  # pragma: no cover
-        pytest.skip("cdk2 protein-ligand fixtures not available")
+    import biotite.structure.io.pdb as bpdb
 
     from jtmol.io.pose_stack_from_biotite import pose_stack_from_biotite
 
@@ -66,12 +60,3 @@ def test_protein_bond_length_angle_exactly_zero() -> None:
     blen, bang = _score_genbonded(ps)
     assert blen == 0.0, f"1ubq gen_bond_length must be 0, got {blen}"
     assert bang == 0.0, f"1ubq gen_bond_angle must be 0, got {bang}"
-
-
-if __name__ == "__main__":  # pragma: no cover
-    test_protein_bond_length_angle_exactly_zero()
-    print("1ubq: gen_bond_length=0  gen_bond_angle=0  OK")
-    try:
-        test_ligand_bond_length_angle_nonzero()
-    except pytest.skip.Exception as e:
-        print(f"SKIP ligand: {e}")

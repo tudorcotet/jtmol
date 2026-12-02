@@ -1,32 +1,29 @@
-"""Unit tests for ``jtmol.kinematics`` — forward / inverse kinematics.
+"""Unit tests for ``jtmol.kinematics`` - forward / inverse kinematics.
 
 These tests exercise the small, self-contained math pieces of the JAX
 kinematics port:
 
-  * ``bondTransform`` / ``invBondTransform`` — local bond DOF <-> HT.
-  * ``jumpTransform`` — local jump DOF -> HT.
-  * ``forward_kin`` — topologically-ordered HT composition over a
-    ``KinForest`` (smoke test + grad test on a trivial tree).
+  * ``bondTransform`` / ``invBondTransform`` - local bond DOF <-> HT.
+  * ``jumpTransform`` - local jump DOF -> HT.
+  * ``forward_kin`` - topologically-ordered HT composition over a
+    ``KinForest`` (smoke test + grad test on a two-node tree).
 
-We deliberately avoid any PDB / pose-stack construction here; the inputs
-are hand-crafted so the tests remain fast and don't depend on the
-rest of the port being ready.
+No PDB or pose stack is built here; the inputs are hand-crafted, so the
+tests are fast and depend only on ``jtmol.kinematics``.
 """
 
 from __future__ import annotations
 
+import jax
+import jax.numpy as jnp
+import numpy as np
 import pytest
 
-jax = pytest.importorskip("jax")
-jnp = pytest.importorskip("jax.numpy")
-np = pytest.importorskip("numpy")
-
 # Kinematic operations rely on float64 internally. Enable x64 at import
-# time — JAX silently downcasts otherwise and the HT math becomes lossy.
+# time - JAX silently downcasts otherwise and the HT math becomes lossy.
 jax.config.update("jax_enable_x64", True)
 
-operations = pytest.importorskip("jtmol.kinematics.operations")
-datatypes = pytest.importorskip("jtmol.kinematics.datatypes")
+from jtmol.kinematics import datatypes, operations  # noqa: E402
 
 bondTransform = operations.bondTransform
 invBondTransform = operations.invBondTransform
@@ -50,9 +47,7 @@ def test_bond_transform_identity():
     """
     HT = bondTransform(jnp.zeros(4, dtype=jnp.float64))
     assert HT.shape == (4, 4)
-    np.testing.assert_allclose(
-        np.asarray(HT), np.eye(4), atol=1e-12, rtol=0.0
-    )
+    np.testing.assert_allclose(np.asarray(HT), np.eye(4), atol=1e-12, rtol=0.0)
 
 
 def test_bond_transform_roundtrip():
@@ -62,20 +57,20 @@ def test_bond_transform_roundtrip():
     Note on the sign convention: ``bondTransform`` / ``invBondTransform``
     follow the C++ ``common.hh`` definitions verbatim. The inverse's
     ``arctan2`` branches flip the sign of phi_c relative to the forward
-    when interpreted naively. This is a convention of the port, not a
-    numerical issue — the C++ upstream behaves identically. To keep the
-    roundtrip test meaningful and unambiguous, we fix phi_c = 0 (so the
-    convention flip is a no-op on that component) and vary phi_p, theta,
-    d freely. For those inputs the full DOF-space round trip is exact.
+    when interpreted naively. tmol's C++ kernel has the same convention,
+    so this is not a numerical issue. The test
+    fixes phi_c = 0 (so the convention flip is a no-op on that
+    component) and varies phi_p, theta, d freely. For those inputs the
+    full DOF-space round trip is exact.
 
-    We *also* assert that for arbitrary phi_c, the fields that are
-    unambiguous under the convention — ``d``, ``|theta|``, and the
+    It *also* asserts that for arbitrary phi_c, the fields that are
+    unambiguous under the convention - ``d``, ``|theta|``, and the
     accumulated origin (``HT[3, :3]``, which depends only on phi_p,
-    theta, d) — are recovered exactly. This covers the "roundtrip" in
+    theta, d) - are recovered exactly. This covers the "roundtrip" in
     the sense that matters for forward kinematics (coordinates depend on
     the origin, not on phi_c).
 
-    Singular configurations (``theta ≈ 0``) are skipped as requested.
+    Singular configurations (``theta ≈ 0``) are skipped.
     """
     rng = np.random.default_rng(0xC0FFEE)
     n_trials = 8
@@ -116,12 +111,10 @@ def test_bond_transform_roundtrip():
         # Unambiguous components: d, |theta|, and the HT origin (which
         # depends only on phi_p, theta, d).
         assert float(recovered[2]) == pytest.approx(d, abs=1e-9)
-        assert float(abs(recovered[1])) == pytest.approx(
-            abs(theta), abs=1e-9
-        )
+        assert float(abs(recovered[1])) == pytest.approx(abs(theta), abs=1e-9)
 
         # Rebuild HT from recovered DOFs and verify the origin row is
-        # preserved — this is what forward kinematics actually uses.
+        # preserved - this is what forward kinematics actually uses.
         HT_rec = bondTransform(recovered)
         np.testing.assert_allclose(
             np.asarray(HT_rec[3, :3]),
@@ -134,10 +127,9 @@ def test_bond_transform_roundtrip():
 def test_bond_transform_at_singular_theta_is_skipped():
     """Sanity: when theta=0 the inverse collapses phi_p into phi_c.
 
-    We don't claim round-trip equality here — we just verify that the
-    singular-branch outputs ``theta=0`` / ``phi_p=0`` as documented, so
-    the skip logic used in :func:`test_bond_transform_roundtrip` is
-    well-founded.
+    Round-trip equality does not hold here. The test asserts that the
+    singular branch outputs ``theta=0`` / ``phi_p=0``, which is why
+    :func:`test_bond_transform_roundtrip` skips these configurations.
     """
     dof4 = jnp.asarray([0.3, 0.0, 1.0, 0.5], dtype=jnp.float64)
     recovered = invBondTransform(bondTransform(dof4))
@@ -159,13 +151,11 @@ def test_jump_transform_identity():
     """
     HT = jumpTransform(jnp.zeros(9, dtype=jnp.float64))
     assert HT.shape == (4, 4)
-    np.testing.assert_allclose(
-        np.asarray(HT), np.eye(4), atol=1e-12, rtol=0.0
-    )
+    np.testing.assert_allclose(np.asarray(HT), np.eye(4), atol=1e-12, rtol=0.0)
 
 
 # ---------------------------------------------------------------------------
-# forward_kin — trivial kinforest
+# forward_kin - two-node kinforest
 # ---------------------------------------------------------------------------
 
 
@@ -209,9 +199,7 @@ def test_forward_kin_trivial():
     assert coords.shape == (2, 3)
 
     # Root sits at the origin (identity HT).
-    np.testing.assert_allclose(
-        np.asarray(coords[0]), np.zeros(3), atol=1e-12
-    )
+    np.testing.assert_allclose(np.asarray(coords[0]), np.zeros(3), atol=1e-12)
     # Child should be at (d, 0, 0).
     np.testing.assert_allclose(
         np.asarray(coords[1]),
@@ -224,8 +212,8 @@ def test_forward_kin_gradient():
     """jax.grad of sum(coords) w.r.t. ``kindof_raw`` is finite.
 
     Smoke-test that the forward-kinematics path is differentiable end to
-    end — this is the main reason we use JAX here (the upstream C++ has a
-    hand-written adjoint; we rely on ``jax.grad``).
+    end (the upstream C++ has a hand-written adjoint; here the derivative
+    comes from ``jax.grad``).
     """
     kf = _trivial_kinforest()
 
@@ -233,7 +221,7 @@ def test_forward_kin_gradient():
         coords = forward_kin(kf, kindof_raw)
         return jnp.sum(coords)
 
-    # Start from a non-trivial DOF vector so no derivative is exactly zero
+    # Start from a non-zero DOF vector so no derivative is exactly zero
     # by coincidence.
     kindof_raw = jnp.zeros((2, 9), dtype=jnp.float64)
     kindof_raw = kindof_raw.at[1, 0].set(0.3)  # phi_p

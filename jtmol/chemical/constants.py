@@ -10,19 +10,17 @@ from typing import Dict
 
 # MAX_SIG_BOND_SEPARATION: The maximum significant bond separation.
 #
-# The maximum number of chemical bonds separating any pair of atoms that we would
-# need to know s.t. if the number of chemical bonds between that pair is less
-# than this value, we would need to know that number exactly, and if the number
-# is greater than or equal to this value, then, for our purposes, knowing that
-# number exactly is not more informative than knowing it is not less than this
+# The number of chemical bonds between a pair of atoms is needed exactly
+# while it is below this value. At or above this value, the exact number
+# is no more informative to scoring than knowing it is not less than this
 # maximum.
 #
 # e.g. The C atom on residue i and the N atom on residue i+2 are 4 chemical bonds
 # apart. Knowing this exactly impacts how these two atoms are scored against each
 # other. The N atom on residue i and the C atom on residue i+2 are 8 chemical bonds
 # apart; no part of scoring will differentiate between an atom pair 8 chemical bonds
-# apart and a pair that is 6 chemical bonds apart, so if MAX_SACS is 6, then we
-# can say the separation between this second pair of atoms is 6 (perhaps because
+# apart and a pair that is 6 chemical bonds apart, so if MAX_SACS is 6, then the
+# separation between this second pair of atoms can be given as 6 (perhaps because
 # computing this distance exactly is slow) without affecting the score.
 MAX_SIG_BOND_SEPARATION: int = 6
 
@@ -30,11 +28,10 @@ MAX_SIG_BOND_SEPARATION: int = 6
 # MAX_PATHS_FROM_CONNECTION:
 #
 # The maximum number of paths coming from a particular block type's connection.
-# Currently this is 13: 1 for the connection atom itself, 3 for the up-to-3 neighbors
+# This is 13: 1 for the connection atom itself, 3 for the up-to-3 neighbors
 # of that atom, and another 9 for the up-to-3 neighbors of each of those.
 #
-# Note: in the future, if we change the maximum number of possible bonds to other atoms,
-# this will need to change. Per aleaverfay, the summation would be
+# The value follows from the maximum number of bonds to other atoms:
 # sum( 0 <= i <= 2, (MAX_N_BONDS_TO_OTHER_ATOMS - 1) ^ i )
 # where MAX_N_BONDS_TO_OTHER_ATOMS is 4.
 MAX_PATHS_FROM_CONNECTION: int = 13
@@ -79,6 +76,16 @@ canonical_aa_3letter: tuple = tuple(one2three.values())
 canonical_aa_1letter: tuple = tuple(one2three.keys())
 
 
+#: ``name3`` of the DNA and RNA nucleotides. The RNA block types are named
+#: RA, RC, RG and RU; their ``name3`` is the PDB residue name.
+nucleic_acid_3letter: tuple = ("DA", "DC", "DG", "DT", "A", "C", "G", "U")
+
+
+#: ``name3`` of the residues in the default palette. The amino acids come
+#: first so that their block-type indices do not depend on what follows.
+default_palette_3letter: tuple = canonical_aa_3letter + nucleic_acid_3letter
+
+
 __all__ = [
     "MAX_SIG_BOND_SEPARATION",
     "MAX_PATHS_FROM_CONNECTION",
@@ -86,4 +93,6 @@ __all__ = [
     "three2one",
     "canonical_aa_3letter",
     "canonical_aa_1letter",
+    "nucleic_acid_3letter",
+    "default_palette_3letter",
 ]

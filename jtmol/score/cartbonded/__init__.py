@@ -1,4 +1,4 @@
-"""Cart-bonded energy term — harmonic geometry penalties enabling Cartesian min."""
+"""Cart-bonded energy term - harmonic geometry penalties enabling Cartesian min."""
 
 from __future__ import annotations
 
@@ -7,8 +7,6 @@ from jtmol.score.cartbonded.potentials import (
     bond_angle_E,
     bond_length_E,
     hxltorsion_E,
-    improper_E,
-    torsion_E,
 )
 
 __all__ = [
@@ -16,6 +14,4 @@ __all__ = [
     "bond_angle_E",
     "bond_length_E",
     "hxltorsion_E",
-    "improper_E",
-    "torsion_E",
 ]

@@ -1,28 +1,23 @@
-"""``jtmol.pose`` -- PoseStack, PackedBlockTypes, and builders (JAX port).
+"""``jtmol.pose``: PoseStack, PackedBlockTypes, builders and pose queries.
 
-Top-level re-exports for the pose package. Imports are lazy via
-``__getattr__`` so a transient bug in one submodule does not prevent
-``import jtmol.pose`` from succeeding.
-
-Public names
-------------
-- :class:`PoseStack` -- the batched molecular system container.
-- :class:`PackedBlockTypes` -- the residue-type palette attached to a
-  ``PoseStack``.
-- :class:`PoseStackBuilder` -- convenience constructors for ``PoseStack``.
-- :class:`PDBInfo` -- per-atom / per-residue PDB metadata.
+Names resolve on first use, so importing the package stays cheap.
 """
 
 from __future__ import annotations
 
 import importlib
 
-
 _EXPORTS = {
     "PoseStack": "jtmol.pose.pose_stack",
     "PackedBlockTypes": "jtmol.pose.packed_block_types",
     "PoseStackBuilder": "jtmol.pose.pose_stack_builder",
     "PDBInfo": "jtmol.pose.pdb_info",
+    "repeat_pose_stack": "jtmol.pose.block_selection",
+    "select_blocks": "jtmol.pose.block_selection",
+    "atom_label": "jtmol.pose.util",
+    "get_named_torsions": "jtmol.pose.util",
+    "get_polymer_type_mask": "jtmol.pose.util",
+    "residue_label": "jtmol.pose.util",
 }
 
 

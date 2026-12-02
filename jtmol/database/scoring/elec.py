@@ -8,15 +8,18 @@ per-atom partial charges).
 
 The downstream tmol code also maintains a ``cp_reps_path_distance``
 array, but that is *derived* from the chemical DB + the cp_reps
-mapping, not stored in the YAML — it therefore isn't a field here.
+mapping, not stored in the YAML - it therefore isn't a field here.
 """
 
 from __future__ import annotations
 
 from typing import Tuple
 
+import os
+
 import attr
-import yaml
+
+from jtmol.database.chemical import load_yaml
 
 from ._structure import structure
 
@@ -51,13 +54,18 @@ class ElecDatabase:
     atom_charge_parameters: Tuple[PartialCharges, ...]
 
     @classmethod
-    def from_file(cls, path: str) -> "ElecDatabase":
-        with open(path, "r") as infile:
-            raw = yaml.safe_load(infile)
+    def from_file(cls, path: str, generated=()) -> "ElecDatabase":
+        """Load ``path``; ``generated`` files that exist add rows to it."""
+        raw = load_yaml(path)
+        for extra in generated:
+            if os.path.exists(extra):
+                more = load_yaml(extra)
+                for section in ("atom_charge_parameters", "atom_cp_reps_parameters"):
+                    raw[section].extend(more.get(section, []))
         return structure(raw, cls)
 
 
-# Friendlier aliases that match the task-spec naming.
+# Aliases under the shorter names.
 GlobalParams = ElecGlobalParams
 atom_charges = PartialCharges  # noqa: N816 - exported for symmetry
 

@@ -1,14 +1,12 @@
 """Hessian normal-mode selection (`jtmol.analysis.hessian`).
 
-Locks the mode-selection fix: B-factors / entropy must be built from the
-**soft** low-frequency internal modes, not the stiff end. The bug this
-guards: `stiff_modes`' ``λ > 1e-3·λ_max`` cutoff sits *above* every soft
-mode (λ_max is a stiff bond stretch), so it keeps the wrong end and the
-B-factor correlation collapses to the null (r≈-0.23 vs +0.68 on 1ubq).
+B-factors / entropy are built from the **soft** low-frequency internal
+modes, not the stiff end. The ``λ > 1e-3·λ_max`` cutoff of `stiff_modes`
+sits *above* every soft mode (λ_max is a stiff bond stretch), so it keeps
+the stiff end, which carries almost none of the B-factor signal.
 
 Uses a synthetic Hessian with a known spectrum so the selection is
-checked deterministically in milliseconds. The full 1ubq Cα B-factor
-correlation lives in ``analysis.demo_hessian.ca_bfactor_benchmark``.
+checked deterministically in milliseconds.
 """
 
 from __future__ import annotations
@@ -61,7 +59,7 @@ def test_soft_modes_k_takes_softest() -> None:
 
 def test_stiff_modes_keep_wrong_end() -> None:
     # The stiff cutoff λ>1e-3·λ_max = 1.0 keeps only λ>=1.0 and EXCLUDES the
-    # soft modes that carry the B-factor signal: the exact bug.
+    # soft modes that carry the B-factor signal.
     e, _ = stiff_modes(_synthetic_hessian())
     e = np.asarray(e)
     assert e.min() >= 1.0
@@ -91,16 +89,48 @@ def test_vibrational_entropy_finite() -> None:
     assert np.isfinite(s)
 
 
-if __name__ == "__main__":  # pragma: no cover
-    import sys
+def test_neighbor_list_hessian_matches_dense() -> None:
+    """The neighbour-list Hessian equals the one from the dense score function.
 
-    fns = [v for k, v in sorted(globals().items()) if k.startswith("test_")]
-    bad = []
-    for fn in fns:
-        try:
-            fn()
-            print(f"PASS  {fn.__name__}")
-        except Exception as exc:  # noqa: BLE001
-            print(f"FAIL  {fn.__name__}: {exc!r}")
-            bad.append(fn.__name__)
-    sys.exit(1 if bad else 0)
+    The dense path differentiates every pair with plain autodiff, so this also
+    checks the second derivative through the ``custom_vjp`` of the list
+    engine's LJ/LK/elec backward. Residues 1-8 of 1ubq are an extended strand,
+    so most pairs lie beyond the cutoff and are absent from the list.
+    """
+    import os
+    import tempfile
+
+    import jtmol
+    from jtmol.analysis.hessian import energy_hessian
+
+    pdb = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data", "1ubq.pdb")
+    with open(pdb) as f:
+        atoms = [ln for ln in f if ln.startswith("ATOM") and int(ln[22:26]) <= 8]
+    with tempfile.TemporaryDirectory() as tmp:
+        frag = os.path.join(tmp, "frag.pdb")
+        with open(frag, "w") as f:
+            f.writelines(atoms)
+        ps = jtmol.pose_stack_from_pdb(frag)
+    sfxn = jtmol.beta2016_score_function()
+
+    h_list, idx_list = energy_hessian(sfxn, ps)
+    h_dense, idx_dense = energy_hessian(sfxn, ps, neighbor_list=False)
+    h_list, h_dense = np.asarray(h_list), np.asarray(h_dense)
+
+    assert np.array_equal(np.asarray(idx_list), np.asarray(idx_dense))
+    assert h_list.shape == h_dense.shape == (3 * idx_list.shape[0],) * 2
+    # The LK channels hold float32 per-atom parameters, which leaves the two
+    # paths about 1e-7 apart in those channels in energy, gradient and Hessian
+    # alike. The other channels agree to 1e-15.
+    rel = np.linalg.norm(h_list - h_dense) / np.linalg.norm(h_dense)
+    assert rel < 1e-6, f"list vs dense Hessian: relative Frobenius {rel:.2e}"
+
+    # A Hessian at another point reuses the compiled product.
+    from jtmol.nonbonded import full_score
+
+    engine = full_score._engine(sfxn)
+    traces = engine.n_traces
+    moved = np.asarray(ps.coords) + 0.01 * np.random.default_rng(0).normal(size=ps.coords.shape)
+    h_moved, _ = energy_hessian(sfxn, ps, coords=moved)
+    assert engine.n_traces == traces
+    assert not np.allclose(np.asarray(h_moved), h_list)

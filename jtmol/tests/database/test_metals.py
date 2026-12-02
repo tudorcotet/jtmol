@@ -1,9 +1,8 @@
-"""feature/metals: divalent metal cations load with jtmol-derived params.
+"""Divalent metal cations load from the parameter database.
 
-These params are OUR OWN (see ljlk.yaml comment), not transcribed from
-Rosetta. This test checks the data path: the metal atom types exist in
-the chemical database and resolve to nonzero LJ/LK parameters, so a
-metal ion placed in a pose would contribute to fa_ljatr/fa_lk.
+The Zn2p, Mg2p and Ca2p atom types and their Lennard-Jones and solvation
+parameters are upstream's, so a metal ion placed in a pose contributes to
+fa_ljatr and fa_lk.
 """
 
 from __future__ import annotations
@@ -25,7 +24,7 @@ def test_metal_atom_types_and_params_load():
         assert name in at, f"atom type {name} missing"
         assert at[name].element == elem
 
-    # LJ/LK params resolve with our nonzero values.
+    # LJ/LK params resolve to nonzero values.
     lj = {p.name: p for p in db.scoring.ljlk.atom_type_parameters}
     for name in ("Zn2p", "Mg2p", "Ca2p"):
         assert name in lj, f"{name} missing from ljlk atom_type_parameters"

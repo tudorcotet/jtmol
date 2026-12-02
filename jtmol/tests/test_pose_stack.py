@@ -7,7 +7,7 @@ chemical database) and verify that:
   * It can be threaded through ``jit`` and ``vmap``.
   * Pose-axis indexing (``ps[0]``) returns a well-formed 1-pose stack.
 
-We build a stand-in ``packed_block_types`` object — just enough for
+The tests use a stand-in ``packed_block_types`` object - just enough for
 PoseStack construction and slicing to work. Since :mod:`jtmol.types`
 ``pytree_dataclass`` decides leaves/aux by *per-instance* ``is_array``
 checks, any non-array stand-in becomes pytree aux automatically.
@@ -15,14 +15,12 @@ checks, any non-array stand-in becomes pytree aux automatically.
 
 from __future__ import annotations
 
+import jax
+import jax.numpy as jnp
+import numpy as np
 import pytest
 
-jax = pytest.importorskip("jax")
-jnp = pytest.importorskip("jax.numpy")
-np = pytest.importorskip("numpy")
-
-pose_stack_mod = pytest.importorskip("jtmol.pose.pose_stack")
-PoseStack = pose_stack_mod.PoseStack
+from jtmol.pose.pose_stack import PoseStack
 
 
 # ---------------------------------------------------------------------------
@@ -35,8 +33,8 @@ class _FakePackedBlockTypes:
 
     ``PoseStack`` only touches ``n_atoms`` / ``active_block_types`` when
     resolving block-level helpers; the pytree tests below don't exercise
-    those paths. We still provide the fields so :meth:`PoseStack.n_res_per_pose`
-    and the ``max_n_atoms_per_block`` property work without crashing.
+    those paths. The fields are there so that :meth:`PoseStack.n_res_per_pose`
+    and the ``max_n_atoms_per_block`` property work.
     """
 
     def __init__(self, n_atoms_per_type, max_n_atoms):
@@ -45,14 +43,10 @@ class _FakePackedBlockTypes:
         self.n_atoms = np.asarray(n_atoms_per_type, dtype=np.int32)
         self.max_n_atoms = int(max_n_atoms)
         # Minimal sequence so ``block_type(...)`` wouldn't explode if called.
-        self.active_block_types = tuple(
-            object() for _ in range(len(self.n_atoms))
-        )
+        self.active_block_types = tuple(object() for _ in range(len(self.n_atoms)))
 
 
-def _minimal_pose_stack(
-    n_poses: int = 2, packed_block_types=None
-) -> "PoseStack":
+def _minimal_pose_stack(n_poses: int = 2, packed_block_types=None) -> "PoseStack":
     """Construct a small, self-consistent ``PoseStack``.
 
     Shape choices:
@@ -63,7 +57,7 @@ def _minimal_pose_stack(
 
     ``packed_block_types`` is accepted as an argument so callers (e.g.
     the ``tree_map`` test) can share the same palette across multiple
-    pose stacks — the pytree aux includes the palette by Python
+    pose stacks - the pytree aux includes the palette by Python
     identity, so two stacks must share the exact same object to have
     matching treedefs.
     """
@@ -93,9 +87,7 @@ def _minimal_pose_stack(
         )
     )
 
-    inter_residue_connections = jnp.full(
-        (n_poses, n_blocks, max_n_conn, 2), -1, dtype=jnp.int32
-    )
+    inter_residue_connections = jnp.full((n_poses, n_blocks, max_n_conn, 2), -1, dtype=jnp.int32)
     inter_block_bondsep = jnp.full(
         (n_poses, n_blocks, n_blocks, max_n_conn, max_n_conn),
         6,
@@ -154,9 +146,7 @@ def test_pytree_flatten_unflatten():
     assert ps2.pdb_info is ps.pdb_info
     # Array fields must round-trip bit-identically.
     np.testing.assert_array_equal(np.asarray(ps2.coords), np.asarray(ps.coords))
-    np.testing.assert_array_equal(
-        np.asarray(ps2.block_type_ind), np.asarray(ps.block_type_ind)
-    )
+    np.testing.assert_array_equal(np.asarray(ps2.block_type_ind), np.asarray(ps.block_type_ind))
 
 
 # ---------------------------------------------------------------------------
@@ -167,7 +157,7 @@ def test_pytree_flatten_unflatten():
 def test_pytree_jit():
     """A function taking a PoseStack and returning ``coords.sum()`` jits.
 
-    This is the main reason PoseStack is a pytree: we need JAX tracing to
+    This is the main reason PoseStack is a pytree: JAX tracing has to
     see through the container and treat coords as a differentiable leaf.
     """
     ps = _minimal_pose_stack()
@@ -178,7 +168,7 @@ def test_pytree_jit():
 
     eager = float(jnp.sum(ps.coords))
     jitted = float(total(ps))
-    # Tolerance: we're summing float32 values; the only source of drift is
+    # Tolerance: the sum is over float32 values; the only source of drift is
     # associativity of sum, which JAX preserves here.
     assert jitted == pytest.approx(eager, rel=0.0, abs=1e-3)
 
@@ -186,24 +176,20 @@ def test_pytree_jit():
 def test_pytree_vmap():
     """vmap over a leading pose-axis of PoseStack-like pytree works.
 
-    We stack two ``PoseStack`` objects with ``jax.tree.map`` so the leading
-    axis becomes a batch axis over PoseStacks, then vmap a function that
-    sums each pose stack's coords. This exercises the same treedef /
+    Two ``PoseStack`` objects are stacked with ``jax.tree.map`` so the leading
+    axis becomes a batch axis over PoseStacks, then a function that
+    sums each pose stack's coords is vmapped. This exercises the same treedef /
     leaf-shape contract that the minimizer relies on.
 
     Both pose stacks must share the same ``packed_block_types`` instance
     (it is pytree aux and compared by Python identity), so treedefs
     match and ``tree_map`` can zip leaves together.
     """
-    shared_pbt = _FakePackedBlockTypes(
-        n_atoms_per_type=[4, 4], max_n_atoms=4
-    )
+    shared_pbt = _FakePackedBlockTypes(n_atoms_per_type=[4, 4], max_n_atoms=4)
     ps_a = _minimal_pose_stack(packed_block_types=shared_pbt)
     ps_b = _minimal_pose_stack(packed_block_types=shared_pbt)
 
-    stacked = jax.tree_util.tree_map(
-        lambda a, b: jnp.stack([a, b], axis=0), ps_a, ps_b
-    )
+    stacked = jax.tree_util.tree_map(lambda a, b: jnp.stack([a, b], axis=0), ps_a, ps_b)
 
     # Each leaf should now have an extra leading dim of length 2.
     leaves = jax.tree_util.tree_leaves(stacked)
@@ -250,9 +236,34 @@ def test_pose_stack_indexing():
     assert sub.n_poses == 1
     assert sub.coords.shape == (1, ps.coords.shape[1], ps.coords.shape[2])
     assert sub.block_type_ind.shape == (1, ps.block_type_ind.shape[1])
-    # Aux must be preserved by identity — the palette is shared.
+    # Aux must be preserved by identity - the palette is shared.
     assert sub.packed_block_types is ps.packed_block_types
     # Content of the slice must match the original's first pose.
-    np.testing.assert_array_equal(
-        np.asarray(sub.coords[0]), np.asarray(ps.coords[0])
-    )
+    np.testing.assert_array_equal(np.asarray(sub.coords[0]), np.asarray(ps.coords[0]))
+
+
+def test_from_poses_keeps_each_pose_energy(pdb_1ubq, pdb_1qys):
+    """A padded two-structure stack scores each pose as it scores alone."""
+    import numpy as np
+
+    import jtmol
+    from jtmol.pose.pose_stack_builder import PoseStackBuilder
+
+    singles = [jtmol.pose_stack_from_pdb(p) for p in (pdb_1ubq, pdb_1qys)]
+    stack = PoseStackBuilder.from_poses(singles)
+    assert stack.coords.shape[0] == 2
+    assert stack.coords.shape[1] == max(s.coords.shape[1] for s in singles)
+
+    sfxn = jtmol.beta2016_score_function()
+    alone = [float(sfxn(s)[0]) for s in singles]
+    np.testing.assert_allclose(np.asarray(sfxn(stack)), alone, rtol=1e-5)
+
+
+def test_indexing_past_the_last_pose_raises(pose_stack_1ubq):
+    """Iteration over a stack ends, and a negative index counts from the end."""
+    import pytest
+
+    assert len(list(pose_stack_1ubq)) == pose_stack_1ubq.n_poses
+    assert pose_stack_1ubq[-1].n_poses == 1
+    with pytest.raises(IndexError):
+        pose_stack_1ubq[pose_stack_1ubq.n_poses]

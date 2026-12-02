@@ -2,20 +2,19 @@
 
 Same pattern as :mod:`jtmol.database.chemical`: a small pure-Python
 recursive walker that matches YAML ``dict`` keys against the field names
-of ``@attr.s(frozen=True)`` classes. This keeps us independent of
-``cattrs`` registered hooks (which mutate global state) and of
-``torch`` at import time.
+of ``@attr.s(frozen=True)`` classes. It needs neither ``cattrs``
+registered hooks, which mutate global state, nor ``torch``.
 
 Supported target types:
 
-* Primitives (``str``, ``int``, ``float``, ``bool``) — value is returned
+* Primitives (``str``, ``int``, ``float``, ``bool``) - value is returned
   as-is (cast to ``float`` if the target is ``float`` but the YAML
   scalar parsed as ``int``).
-* ``Optional[T]`` — ``None`` passes through, otherwise recurse into ``T``.
-* ``Tuple[T, ...]`` — variadic tuples; each element is structured into
+* ``Optional[T]`` - ``None`` passes through, otherwise recurse into ``T``.
+* ``Tuple[T, ...]`` - variadic tuples; each element is structured into
   ``T`` and the whole thing wrapped in a ``tuple``.
-* ``Dict[str, V]`` — keys kept as-is, values structured into ``V``.
-* Nested attrs-decorated classes — recursively structured using the
+* ``Dict[str, V]`` - keys kept as-is, values structured into ``V``.
+* Nested attrs-decorated classes - recursively structured using the
   field list from ``__attrs_attrs__``.
 
 A single ``Angle`` scalar type alias is re-exported here; it is a
@@ -25,6 +24,7 @@ A single ``Angle`` scalar type alias is re-exported here; it is a
 
 from __future__ import annotations
 
+import functools
 import typing
 from typing import Any, NewType, Tuple
 
@@ -43,6 +43,15 @@ Angle = NewType("Angle", float)
 # --------------------------------------------------------------------- #
 # Recursive structurer                                                  #
 # --------------------------------------------------------------------- #
+
+
+@functools.lru_cache(maxsize=None)
+def _type_hints(t: type) -> dict:
+    """Field types of an attrs class, with forward references resolved."""
+    try:
+        return typing.get_type_hints(t)
+    except Exception:
+        return {a.name: a.type for a in t.__attrs_attrs__}
 
 
 def _is_attrs_class(t: Any) -> bool:
@@ -82,24 +91,16 @@ def structure(value: Any, target_type: Any) -> Any:
                 f"Expected mapping for {target_type.__name__}, "
                 f"got {type(value).__name__}: {value!r}"
             )
-        try:
-            hints = typing.get_type_hints(target_type)
-        except Exception:
-            hints = {a.name: a.type for a in target_type.__attrs_attrs__}
+        hints = _type_hints(target_type)
         kwargs = {}
         for field in target_type.__attrs_attrs__:
             if field.name in value:
-                kwargs[field.name] = structure(
-                    value[field.name], hints.get(field.name, field.type)
-                )
+                kwargs[field.name] = structure(value[field.name], hints.get(field.name, field.type))
             elif field.default is not attr.NOTHING:
                 # Let attrs apply the field default.
                 pass
             else:
-                raise KeyError(
-                    f"Missing required field {field.name!r} for "
-                    f"{target_type.__name__}"
-                )
+                raise KeyError(f"Missing required field {field.name!r} for {target_type.__name__}")
         return target_type(**kwargs)
 
     origin = typing.get_origin(target_type)
@@ -132,4 +133,16 @@ def structure(value: Any, target_type: Any) -> Any:
     return value
 
 
-__all__ = ["Angle", "structure"]
+_LOOKUP_FIELDS = ("table_id", "res_middle", "res_upper", "invert_phi", "invert_psi")
+
+
+def lookup_from_arrays(data: Any, row_type: Any) -> Any:
+    """Rama / omega lookup rows stored in an ``.npz`` as ``lookup__<field>``
+    columns; None if there are none."""
+    if "lookup__table_id" not in data:
+        return None
+    columns = [data[f"lookup__{f}"].tolist() for f in _LOOKUP_FIELDS]
+    return tuple(row_type(*row) for row in zip(*columns))
+
+
+__all__ = ["Angle", "structure", "lookup_from_arrays"]

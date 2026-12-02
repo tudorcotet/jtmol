@@ -12,21 +12,18 @@ term is a thin wrapper around a C++ CUDA kernel that (per residue):
   adds a 3-D (phi, psi, chi_last) ``-log P`` contribution.
 
 This JAX port keeps exactly that three-channel split
-(``dunbrack_rot`` / ``dunbrack_rotdev`` / ``dunbrack_semirot``) but
-drops the cubic b-spline in favour of bi/trilinear interpolation on
-the *already-evaluated* probability grids shipped in
-``dunbrack.bin``. See :mod:`.potentials` for the math.
+(``dunbrack_rot`` / ``dunbrack_rotdev`` / ``dunbrack_semirot``) and
+interpolates with periodic cubic b-splines, as upstream does: the
+library tables are prefiltered into b-spline coefficients at setup.
+See :mod:`.potentials` for the math.
 
-Gotchas & design decisions
---------------------------
-1. **Graceful degradation.** The upstream library tables live in
-   ``dunbrack.bin`` -- a ``torch.save`` pickle that we can only
-   deserialise when ``torch`` is importable
-   (:mod:`jtmol.database.scoring.dunbrack_libraries`). If the
-   tables are absent (empty ``rotameric_libraries`` /
-   ``semi_rotameric_libraries``) we still expose the term, but all
-   three score channels return zero for every pose. This lets the
-   score function stay wired up in environments without ``torch``.
+Design
+------
+1. **Library.** The library tables are read by
+   :mod:`jtmol.database.scoring.dunbrack_libraries` from
+   ``dunbrack.npz``. A state with ``empty`` set scores zero in all
+   three channels. :mod:`jtmol.nonbonded` builds such states;
+   :meth:`DunbrackEnergyTerm.setup_for_pose_stack` never does.
 
 2. **Per-residue torsion atom indices.** Setup walks every block type
    in the ``PackedBlockTypes`` palette, pulls out the ``phi``,
@@ -68,15 +65,16 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
-from jtmol.numeric.bspline import bspline_coefficients
+from jtmol.database.chemical import l_base_name
+from jtmol.numeric.bspline import spline_at
 from jtmol.score.common.geom import dihedral_angle
 from jtmol.score.dunbrack.potentials import (
-    _bicubic_bspline_interpolate,
     _frac_index,
     bspline3_coeffs_for_2d_table,
     dunbrack_rotdev_score,
     dunbrack_semirot_score,
 )
+from jtmol.score.common.palette import kept_on
 from jtmol.score.energy_term import EnergyTerm
 from jtmol.score.score_types import ScoreType
 from jtmol.types import pytree_dataclass
@@ -94,9 +92,7 @@ def _base3_encode_rotamers(rotamers_1based: np.ndarray) -> np.ndarray:
     each chi in ``{1, 2, 3}``. Returns ``[n]`` int32.
     """
     k = int(rotamers_1based.shape[1])
-    exponents = np.array(
-        [3 ** (k - 1 - i) for i in range(k)], dtype=np.int32
-    )
+    exponents = np.array([3 ** (k - 1 - i) for i in range(k)], dtype=np.int32)
     return np.sum((rotamers_1based - 1) * exponents, axis=1, dtype=np.int32)
 
 
@@ -113,10 +109,10 @@ class DunbrackTermState:
     ``vmap``; Python ints / bools are aux metadata.
     """
 
-    # --- empty-library flag -------------------------------------------- #
+    # --- empty flag ---------------------------------------------------- #
     # When ``True`` the score returns zeros for every pose and never
-    # touches the table leaves. Aux (non-array) so we can branch on it
-    # with a Python ``if`` at trace time.
+    # touches the table leaves. Aux (non-array), so a Python ``if`` can
+    # branch on it at trace time.
     empty: bool
 
     # --- per-block-type palette ---------------------------------------- #
@@ -130,11 +126,13 @@ class DunbrackTermState:
     n_chi_per_type: jnp.ndarray  # int32 [n_types]
     n_rotameric_chi_per_type: jnp.ndarray  # int32 [n_types]
     is_semirotameric_per_type: jnp.ndarray  # bool  [n_types]
+    # -1 for a D-amino acid, which reads its L form's library at the mirror
+    # image of its torsions; else 1
+    mirror_per_type: jnp.ndarray  # float32 [n_types]
 
     # --- library tables ----------------------------------------------- #
     # All libraries resampled onto a common phi/psi grid shape
-    # (36 x 36 per upstream) so we can stack. If the tables are empty,
-    # the shapes are (0, ...); guard with ``empty`` before use.
+    # (36 x 36 per upstream) so they stack.
     rot_neglnprob_table: jnp.ndarray  # float32 [n_aa, max_nrot, N, N]
     rot_mean_table: jnp.ndarray  # float32 [n_aa, max_nrot, max_nchi, N, N]
     rot_sdev_table: jnp.ndarray  # float32 [n_aa, max_nrot, max_nchi, N, N]
@@ -160,24 +158,45 @@ class DunbrackTermState:
 # --------------------------------------------------------------------------- #
 
 
+def _fill_missing_wells(ri2ti: np.ndarray, nchi: int, probs: np.ndarray) -> None:
+    """Give each rotamer well absent from a library a defined well's row.
+
+    The representative is the first defined well that differs in one chi,
+    scanning from the last chi inward with bins in order; if there is none,
+    the rotamer that is most probable on average. ``ri2ti`` is edited in
+    place over its first ``3**nchi`` entries.
+    """
+    defined = ri2ti[: 3**nchi].tolist()
+    most_common = None
+    for well, row in enumerate(defined):
+        if row >= 0:
+            continue
+        for stride in (3**e for e in range(nchi)):
+            bin_ = (well // stride) % 3
+            alts = (well + (b - bin_) * stride for b in range(3) if b != bin_)
+            alt = next((a for a in alts if defined[a] >= 0), None)
+            if alt is not None:
+                ri2ti[well] = defined[alt]
+                break
+        else:
+            if most_common is None:
+                most_common = int(probs.reshape(probs.shape[0], -1).mean(1).argmax())
+            ri2ti[well] = most_common
+
+
+# Stacked library tables per Dunbrack database, keyed by ``id``. The tables are
+# a pure function of the database, so every term instance built on one database
+# shares them. Each entry holds the database too, which keeps its id from
+# being reused.
+_LIB_CACHE: dict = {}
+
+
 class DunbrackEnergyTerm(EnergyTerm):
     """Dunbrack rotamer library energy term."""
 
     def __init__(self, param_db: Any):
         super().__init__(param_db=param_db)
-        # ``param_db.scoring.dun`` is the legacy alias for
-        # ``param_db.scoring.dunbrack``.
         self.dun_db = param_db.scoring.dunbrack
-        # Library-level B-spline table cache. The rotameric /
-        # semirotameric stacks depend only on ``dun_db`` (they prefilter
-        # the per-AA probability grids into B-spline coefficients), so we
-        # build them once and reuse across any number of pose stacks.
-        # ``None`` until the first :meth:`setup_for_pose_stack` call.
-        self._lib_cache: Optional[dict] = None
-
-    @classmethod
-    def class_name(cls) -> str:
-        return "Dunbrack"
 
     def score_types_provided(self) -> List[ScoreType]:
         return [
@@ -195,67 +214,46 @@ class DunbrackEnergyTerm(EnergyTerm):
 
         The stacked tables (rot_nlp / rot_mean / rot_sdev / ri2ti /
         bb_{start,step,period} and their semirotameric counterparts) are
-        a pure function of ``self.dun_db`` — they re-prefilter the
+        a pure function of ``self.dun_db`` - they re-prefilter the
         per-AA (phi, psi[, chi_last]) probability grids into B-spline
-        coefficients via :func:`bspline_coefficients`. That numpy
-        prefilter cost dominates :meth:`setup_for_pose_stack` (~20-30 s
-        on the first call). Compute once; reuse across every subsequent
-        pose stack that shares this term instance.
+        coefficients. Compute once per database; every term instance
+        built on that database reuses the result through ``_LIB_CACHE``.
         """
-        if self._lib_cache is not None:
-            return self._lib_cache
+        shared = _LIB_CACHE.get(id(self.dun_db))
+        if shared is not None:
+            return shared[1]
 
-        rot_libs = tuple(self.dun_db.rotameric_libraries or ())
-        semi_libs = tuple(self.dun_db.semi_rotameric_libraries or ())
+        rot_libs = tuple(self.dun_db.rotameric_libraries)
+        semi_libs = tuple(self.dun_db.semi_rotameric_libraries)
         all_libs = rot_libs + semi_libs
-        empty = len(all_libs) == 0
         lookup = {m.residue_name: m.dun_table_name for m in self.dun_db.dun_lookup}
         tablename_to_index = {lib.table_name: i for i, lib in enumerate(all_libs)}
         n_rot = len(rot_libs)
 
-        if empty:
-            # Degenerate dummy tables so shapes type-check inside jit.
-            rot_nlp = np.zeros((0, 1, 1, 1), dtype=np.float32)
-            rot_mean = np.zeros((0, 1, 1, 1, 1), dtype=np.float32)
-            rot_sdev = np.zeros((0, 1, 1, 1, 1), dtype=np.float32)
-            ri2ti = np.zeros((0, 1), dtype=np.int32)
-            bb_start = np.zeros((0, 2), dtype=np.float32)
-            bb_step = np.zeros((0, 2), dtype=np.float32)
-            bb_period = np.zeros((0, 2), dtype=np.float32)
-            sr_table = np.zeros((0, 1, 1, 1, 1), dtype=np.float32)
-            sr_index = np.full((0,), -1, dtype=np.int32)
-            sr_ri2ti = np.zeros((0, 1), dtype=np.int32)
-            sr_start = np.zeros((0, 3), dtype=np.float32)
-            sr_step = np.zeros((0, 3), dtype=np.float32)
-            sr_period = np.zeros((0, 3), dtype=np.float32)
-        else:
-            (
-                rot_nlp,
-                rot_mean,
-                rot_sdev,
-                ri2ti,
-                bb_start,
-                bb_step,
-                bb_period,
-            ) = self._stack_rotameric_tables(all_libs, n_rot)
-            # ri2ti.shape[1] == 3 ** max_nchi; pass the dim directly so the
-            # semirot helper can size its own rot-bin map without recomputing log3.
-            (
-                sr_table,
-                sr_index,
-                sr_ri2ti,
-                sr_start,
-                sr_step,
-                sr_period,
-            ) = self._stack_semirotameric_tables(
-                all_libs, semi_libs, int(ri2ti.shape[1])
-            )
+        (
+            rot_nlp,
+            rot_mean,
+            rot_sdev,
+            ri2ti,
+            bb_start,
+            bb_step,
+            bb_period,
+        ) = self._stack_rotameric_tables(all_libs, n_rot)
+        # ri2ti.shape[1] == 3 ** max_nchi; pass the dim directly so the
+        # semirot helper can size its own rot-bin map without recomputing log3.
+        (
+            sr_table,
+            sr_index,
+            sr_ri2ti,
+            sr_start,
+            sr_step,
+            sr_period,
+        ) = self._stack_semirotameric_tables(all_libs, semi_libs, int(ri2ti.shape[1]))
 
         # Eagerly move to device so they're ready leaves for the pytree;
         # doing this once avoids the ``jnp.asarray`` host->device copy
         # on every :meth:`setup_for_pose_stack` call.
-        self._lib_cache = {
-            "empty": bool(empty),
+        cache = {
             "lookup": lookup,
             "tablename_to_index": tablename_to_index,
             "n_rot": n_rot,
@@ -274,28 +272,23 @@ class DunbrackEnergyTerm(EnergyTerm):
             "sr_step": jnp.asarray(sr_step, dtype=jnp.float32),
             "sr_period": jnp.asarray(sr_period, dtype=jnp.float32),
         }
-        return self._lib_cache
+        _LIB_CACHE[id(self.dun_db)] = (self.dun_db, cache)
+        return cache
 
-    def _annotate_pbt(self, pbt: Any) -> None:
-        """Cache per-BT Dunbrack metadata on ``pbt`` (palette-level).
+    def _palette_tables(self, pbt: Any) -> dict:
+        """What the state reads by block type, kept on the palette by database:
 
-        After this call ``pbt`` has these four attributes cached so
-        subsequent :meth:`setup_for_pose_stack` calls for the same
-        palette are near-instant:
-
-        * ``dunbrack_dihedral_uaids``    ``int32[n_types, 6, 4, 3]``
-        * ``dunbrack_aa_table_ind``      ``int32[n_types]``
-        * ``dunbrack_n_chi_per_type``    ``int32[n_types]``
-        * ``dunbrack_n_rotameric_chi``   ``int32[n_types]``
-        * ``dunbrack_is_semirotameric``  ``bool[n_types]``
-
-        These are a pure function of ``pbt.active_block_types`` and
-        ``self.dun_db`` — neither of which changes across pose stacks —
-        so we compute them once and leave them on the palette.
+        * ``dihedral_uaids``              ``int32[n_types, 6, 4, 3]``
+        * ``aa_table_ind``                ``int32[n_types]``
+        * ``n_chi_per_type``              ``int32[n_types]``
+        * ``n_rotameric_chi_per_type``    ``int32[n_types]``
+        * ``is_semirotameric_per_type``   ``bool[n_types]``
+        * ``mirror_per_type``             ``float32[n_types]``
         """
-        if hasattr(pbt, "dunbrack_dihedral_uaids"):
-            return
+        key = "dunbrack", id(self.dun_db)
+        return kept_on(pbt, key, lambda: self._build_palette_tables(pbt), self.dun_db)
 
+    def _build_palette_tables(self, pbt: Any) -> dict:
         cache = self._get_lib_cache()
         lookup = cache["lookup"]
         tablename_to_index = cache["tablename_to_index"]
@@ -307,17 +300,19 @@ class DunbrackEnergyTerm(EnergyTerm):
         n_chi_per_type = np.zeros((n_types,), dtype=np.int32)
         n_rot_chi_per_type = np.zeros((n_types,), dtype=np.int32)
         is_sr_per_type = np.zeros((n_types,), dtype=bool)
+        mirror_per_type = np.ones((n_types,), dtype=np.float32)
 
         for bt_ind, bt in enumerate(pbt.active_block_types):
-            # Upstream's dunbrack energy term keys the lookup off
-            # ``block_type.base_name`` (e.g. ``HIS_POS``), not ``name3``
-            # (``HIS``). For residues whose base_name is not in the
-            # library -- which includes HIS_POS, HIS_D, CYD -- upstream
-            # falls back to ``-1`` and skips dunbrack scoring for them.
-            # We mirror that to keep the forward energies identical.
+            # The lookup is keyed by ``base_name`` (``HIS_POS``), not ``name3``
+            # (``HIS``), as upstream does. A base name missing from
+            # ``dunbrack.yaml`` gets no rotamer energy. A D-amino acid reads
+            # the library of the L type it mirrors.
             base_name = getattr(bt, "base_name", None) or getattr(bt, "name3", None)
             if base_name is None:
                 continue
+            if bt.properties.polymer.sidechain_chirality == "d":
+                base_name = l_base_name(bt)
+                mirror_per_type[bt_ind] = -1.0
             table_name = lookup.get(base_name)
             if table_name is None:
                 continue
@@ -329,17 +324,11 @@ class DunbrackEnergyTerm(EnergyTerm):
             n_chi_per_type[bt_ind] = int(lib.rotameric_data.rotamers.shape[1])
             is_sr = lib_idx >= n_rot
             is_sr_per_type[bt_ind] = is_sr
-            n_rot_chi_per_type[bt_ind] = (
-                n_chi_per_type[bt_ind] - (1 if is_sr else 0)
-            )
+            n_rot_chi_per_type[bt_ind] = n_chi_per_type[bt_ind] - (1 if is_sr else 0)
 
         # Per-BT dihedral uaids: [n_types, 6, 4, 3].
-        dih_uaids_np = np.full(
-            (n_types, _N_DIHEDRALS, 4, 3), -1, dtype=np.int32
-        )
-        torsion_names = ("phi", "psi") + tuple(
-            f"chi{i + 1}" for i in range(_MAX_N_CHI)
-        )
+        dih_uaids_np = np.full((n_types, _N_DIHEDRALS, 4, 3), -1, dtype=np.int32)
+        torsion_names = ("phi", "psi") + tuple(f"chi{i + 1}" for i in range(_MAX_N_CHI))
         for bt_ind, bt in enumerate(pbt.active_block_types):
             t2u = getattr(bt, "torsion_to_uaids", None)
             if t2u is None:
@@ -351,18 +340,16 @@ class DunbrackEnergyTerm(EnergyTerm):
                 for a_ind in range(4):
                     dih_uaids_np[bt_ind, d_ind, a_ind, :] = uaids[a_ind][:3]
 
-        for attr, arr, dtype in (
-            ("dunbrack_dihedral_uaids", dih_uaids_np, jnp.int32),
-            ("dunbrack_aa_table_ind", aa_table_ind, jnp.int32),
-            ("dunbrack_n_chi_per_type", n_chi_per_type, jnp.int32),
-            ("dunbrack_n_rotameric_chi", n_rot_chi_per_type, jnp.int32),
-            ("dunbrack_is_semirotameric", is_sr_per_type, bool),
-        ):
-            setattr(pbt, attr, jnp.asarray(arr, dtype=dtype))
+        return {
+            "dihedral_uaids": jnp.asarray(dih_uaids_np, jnp.int32),
+            "aa_table_ind": jnp.asarray(aa_table_ind, jnp.int32),
+            "n_chi_per_type": jnp.asarray(n_chi_per_type, jnp.int32),
+            "n_rotameric_chi_per_type": jnp.asarray(n_rot_chi_per_type, jnp.int32),
+            "is_semirotameric_per_type": jnp.asarray(is_sr_per_type, bool),
+            "mirror_per_type": jnp.asarray(mirror_per_type, jnp.float32),
+        }
 
-    def setup_for_pose_stack(
-        self, pose_stack: Any, pbt: Any = None
-    ) -> DunbrackTermState:
+    def setup_for_pose_stack(self, pose_stack: Any, pbt: Any = None) -> DunbrackTermState:
         """Build the precomputed ``DunbrackTermState``.
 
         Walks the ``PackedBlockTypes`` palette, pulls out phi/psi/chi
@@ -370,22 +357,17 @@ class DunbrackEnergyTerm(EnergyTerm):
         rotamer library into flat ``[n_aa, ...]`` arrays ready for
         gather-based lookup at score time.
 
-        All of this is per-palette / per-library — not per-pose — so we
-        cache it on ``pbt`` (BT metadata) and on ``self`` (library
+        All of this is per-palette / per-library - not per-pose - so it
+        is cached on ``pbt`` (BT metadata) and on ``self`` (library
         tables). Only the assembly of the final pytree bag happens on a
         per-pose-stack basis, which is near-instant.
         """
         pbt = pose_stack.packed_block_types if pbt is None else pbt
-        self._annotate_pbt(pbt)
         cache = self._get_lib_cache()
 
         return DunbrackTermState(
-            empty=cache["empty"],
-            dihedral_uaids=pbt.dunbrack_dihedral_uaids,
-            aa_table_ind=pbt.dunbrack_aa_table_ind,
-            n_chi_per_type=pbt.dunbrack_n_chi_per_type,
-            n_rotameric_chi_per_type=pbt.dunbrack_n_rotameric_chi,
-            is_semirotameric_per_type=pbt.dunbrack_is_semirotameric,
+            empty=False,
+            **self._palette_tables(pbt),
             rot_neglnprob_table=cache["rot_nlp"],
             rot_mean_table=cache["rot_mean"],
             rot_sdev_table=cache["rot_sdev"],
@@ -416,40 +398,36 @@ class DunbrackEnergyTerm(EnergyTerm):
             rotamer_means          : [nrot, N_phi, N_psi, nchi]
             rotamer_stdvs          : [nrot, N_phi, N_psi, nchi]
 
-        We pad to ``max_nrot`` / ``max_nchi`` across AAs, convert means/
-        sigmas from degrees to radians, and apply the upstream wrap
-        (means near ``-pi`` are shifted towards ``+pi``).
+        The tables are padded to ``max_nrot`` / ``max_nchi`` across AAs,
+        means / sigmas are converted from degrees to radians, and the
+        upstream wrap is applied (means near ``-pi`` are shifted towards
+        ``+pi``).
 
         ``n_rot_libs`` is the number of purely-rotameric libraries at the
         start of ``all_libs``; entries at index ``>= n_rot_libs`` are
         semirotameric. For semirotameric libs the ``rotamers`` table also
         encodes the (discretised) terminal-chi bin as an extra integer
-        in ``[1, N_chi_last]`` (not ``[1, 3]``), so we *cannot* use the
-        full ``rotamers`` array to build the ``rotind -> table-row``
-        lookup. Instead we use :attr:`SemiRotamericAADunbrackLibrary.rotameric_chi_rotamers`
+        in ``[1, N_chi_last]`` (not ``[1, 3]``), so the
+        full ``rotamers`` array *cannot* build the ``rotind -> table-row``
+        lookup. The lookup uses
+        :attr:`SemiRotamericAADunbrackLibrary.rotameric_chi_rotamers`,
         which only covers the rotameric chis and maps cleanly into a
-        ``3^n_rotameric_chi`` index space. Following upstream we assume
+        ``3^n_rotameric_chi`` index space. As upstream does, this assumes
         the 18 (= 3x6) / 54 (= 9x6) / 36 (= 3x12) rotamer rows are sorted
         grouped by rotameric bin, so a representative "first sub-row"
         (``n_nonrot_sub * rotameric_bin``) is stored in ``ri2ti``.
         """
         n_aa = len(all_libs)
-        # We expect the canonical 36x36 grid but derive it from the data.
+        # The canonical grid is 36x36; the size is read from the data.
         n_phi = all_libs[0].rotameric_data.rotamer_probabilities.shape[1]
         n_psi = all_libs[0].rotameric_data.rotamer_probabilities.shape[2]
-        max_nrot = max(
-            int(lib.rotameric_data.rotamer_probabilities.shape[0]) for lib in all_libs
-        )
+        max_nrot = max(int(lib.rotameric_data.rotamer_probabilities.shape[0]) for lib in all_libs)
         max_nchi = max(int(lib.rotameric_data.rotamers.shape[1]) for lib in all_libs)
 
         rot_nlp = np.zeros((n_aa, max_nrot, n_phi, n_psi), dtype=np.float32)
-        rot_mean = np.zeros(
-            (n_aa, max_nrot, max_nchi, n_phi, n_psi), dtype=np.float32
-        )
-        rot_sdev = np.ones(
-            (n_aa, max_nrot, max_nchi, n_phi, n_psi), dtype=np.float32
-        )
-        ri2ti = np.full((n_aa, 3 ** max_nchi), -1, dtype=np.int32)
+        rot_mean = np.zeros((n_aa, max_nrot, max_nchi, n_phi, n_psi), dtype=np.float32)
+        rot_sdev = np.ones((n_aa, max_nrot, max_nchi, n_phi, n_psi), dtype=np.float32)
+        ri2ti = np.full((n_aa, 3**max_nchi), -1, dtype=np.int32)
         bb_start = np.zeros((n_aa, 2), dtype=np.float32)
         bb_step = np.zeros((n_aa, 2), dtype=np.float32)
         bb_period = np.full((n_aa, 2), 2.0 * np.pi, dtype=np.float32)
@@ -465,7 +443,7 @@ class DunbrackEnergyTerm(EnergyTerm):
             # this table through ``BSplineInterpolation.from_coordinates``
             # before interpolating, i.e. the tables stored on the term are
             # B-spline *coefficients*, not raw sample values. Mirror that
-            # here so our interpolator (bicubic B-spline with periodic BCs)
+            # here so the interpolator (bicubic B-spline with periodic BCs)
             # matches upstream to ~float32 precision.
             probs = np.asarray(rd.rotamer_probabilities, dtype=np.float32)
             probs = np.where(probs <= 0, 1e-6, probs)
@@ -477,9 +455,7 @@ class DunbrackEnergyTerm(EnergyTerm):
             means_deg = np.asarray(rd.rotamer_means, dtype=np.float32)
             means_deg = np.where(means_deg < -120.0, means_deg + 360.0, means_deg)
             means_rad = means_deg * (np.pi / 180.0)
-            sdevs_rad = np.asarray(rd.rotamer_stdvs, dtype=np.float32) * (
-                np.pi / 180.0
-            )
+            sdevs_rad = np.asarray(rd.rotamer_stdvs, dtype=np.float32) * (np.pi / 180.0)
             # upstream shape: [nrot, N_phi, N_psi, nchi] -> [nrot, nchi, N_phi, N_psi]
             means_rad = np.moveaxis(means_rad, -1, 1)
             sdevs_rad = np.moveaxis(sdevs_rad, -1, 1)
@@ -490,7 +466,7 @@ class DunbrackEnergyTerm(EnergyTerm):
             # load time, i.e. the tables on the score term are bicubic
             # B-spline *coefficients*, not raw sample values. Mirror that
             # here by applying the same separable causal / anti-causal
-            # cubic prefilter (``bspline_coefficients`` with degree=3).
+            # cubic prefilter.
             rot_mean[ai, :nrot, :nchi] = bspline3_coeffs_for_2d_table(means_rad)
             rot_sdev[ai, :nrot, :nchi] = bspline3_coeffs_for_2d_table(sdevs_rad)
 
@@ -500,9 +476,7 @@ class DunbrackEnergyTerm(EnergyTerm):
                 # For semirotameric libs, use rotameric_chi_rotamers so
                 # every entry of the source table is a pure base-3
                 # rotamer-bin tuple (no discretised last chi).
-                src_rotamers = np.asarray(
-                    lib.rotameric_chi_rotamers, dtype=np.int32
-                )
+                src_rotamers = np.asarray(lib.rotameric_chi_rotamers, dtype=np.int32)
                 rotinds = _base3_encode_rotamers(src_rotamers)
                 # Upstream picks n_nonrot_sub * bin as the representative
                 # rotameric-table row (first of the discretised-last-chi
@@ -520,26 +494,21 @@ class DunbrackEnergyTerm(EnergyTerm):
                 # base-3 bins to the same table row as a *defined* rotamer.
                 # Shape: [n_alias, 2 * nchi] -- first nchi cols = "orig"
                 # (aliased) bin, last nchi cols = "alt" (already-mapped)
-                # bin. For each alias row we set ri2ti[orig] = ri2ti[alt].
+                # bin. Each alias row sets ri2ti[orig] = ri2ti[alt].
                 alias = getattr(rd, "rotamer_alias", None)
                 if alias is not None:
                     alias_np = np.asarray(alias, dtype=np.int32)
                     if alias_np.ndim == 2 and alias_np.shape[0] > 0:
                         alias_nchi = alias_np.shape[1] // 2
-                        orig_inds = _base3_encode_rotamers(
-                            alias_np[:, :alias_nchi]
-                        )
-                        alt_inds = _base3_encode_rotamers(
-                            alias_np[:, alias_nchi:]
-                        )
+                        orig_inds = _base3_encode_rotamers(alias_np[:, :alias_nchi])
+                        alt_inds = _base3_encode_rotamers(alias_np[:, alias_nchi:])
                         ri2ti[ai, orig_inds] = ri2ti[ai, alt_inds]
+                _fill_missing_wells(ri2ti[ai], nchi, probs)
 
             bb_start[ai] = np.asarray(rd.backbone_dihedral_start, dtype=np.float32) * (
                 np.pi / 180.0
             )
-            bb_step[ai] = np.asarray(rd.backbone_dihedral_step, dtype=np.float32) * (
-                np.pi / 180.0
-            )
+            bb_step[ai] = np.asarray(rd.backbone_dihedral_step, dtype=np.float32) * (np.pi / 180.0)
 
         return rot_nlp, rot_mean, rot_sdev, ri2ti, bb_start, bb_step, bb_period
 
@@ -582,13 +551,9 @@ class DunbrackEnergyTerm(EnergyTerm):
         n_phi = semi_libs[0].nonrotameric_chi_probabilities.shape[1]
         n_psi = semi_libs[0].nonrotameric_chi_probabilities.shape[2]
         n_chi = semi_libs[0].nonrotameric_chi_probabilities.shape[3]
-        max_nrot_sr = max(
-            int(lib.nonrotameric_chi_probabilities.shape[0]) for lib in semi_libs
-        )
+        max_nrot_sr = max(int(lib.nonrotameric_chi_probabilities.shape[0]) for lib in semi_libs)
 
-        sr_table = np.zeros(
-            (n_sr, max_nrot_sr, n_phi, n_psi, n_chi), dtype=np.float32
-        )
+        sr_table = np.zeros((n_sr, max_nrot_sr, n_phi, n_psi, n_chi), dtype=np.float32)
         sr_index = np.full((n_aa,), -1, dtype=np.int32)
         sr_ri2ti = np.full((n_aa, n_rotbins), -1, dtype=np.int32)
         sr_start = np.zeros((n_sr, 3), dtype=np.float32)
@@ -613,10 +578,7 @@ class DunbrackEnergyTerm(EnergyTerm):
             # Apply the same tricubic B-spline prefilter here so that a
             # matching tricubic evaluator at score time reproduces the
             # upstream numbers.
-            for ri in range(nrot_sr):
-                sr_table[si, ri] = np.asarray(
-                    bspline_coefficients(raw_nlp[ri], degree=3)
-                )
+            sr_table[si, :nrot_sr] = bspline3_coeffs_for_2d_table(raw_nlp, n_axes=3)
 
             # Backbone axes are in the same 10-deg spacing as rotameric.
             sr_start[si] = np.array(
@@ -642,7 +604,7 @@ class DunbrackEnergyTerm(EnergyTerm):
 
             # sr_rotind2tableind: rotameric-bin -> semirot row. The
             # semirot probability table has ``nrot_sr`` rows, one per
-            # rotameric-chi bin. We map base-3 rotameric-chi indices into
+            # rotameric-chi bin. Base-3 rotameric-chi indices map into
             # ``[0, nrot_sr)``.
             src_rotamers = np.asarray(lib.rotameric_chi_rotamers, dtype=np.int32)
             rotinds = _base3_encode_rotamers(src_rotamers)
@@ -671,9 +633,7 @@ class DunbrackEnergyTerm(EnergyTerm):
                 ScoreType.dunbrack_semirot: zero,
             }
 
-        coords = (
-            coords_override if coords_override is not None else pose_stack.coords
-        )
+        coords = coords_override if coords_override is not None else pose_stack.coords
         pbt = pose_stack.packed_block_types
 
         # Resolve the 6 dihedrals per (pose, block) into a single
@@ -687,13 +647,12 @@ class DunbrackEnergyTerm(EnergyTerm):
             pbt.conn_atoms,
             pbt.atom_is_real,
             term_state.dihedral_uaids,
+            term_state.mirror_per_type,
         )
 
         # Vectorised per-residue score.
         rot_per_res, rotdev_per_res, semirot_per_res = jax.vmap(
-            jax.vmap(
-                _score_single_residue, in_axes=(0, 0, 0, None)
-            ),
+            jax.vmap(_score_single_residue, in_axes=(0, 0, 0, None)),
             in_axes=(0, 0, 0, None),
         )(
             dihedrals,
@@ -723,8 +682,14 @@ class DunbrackEnergyTerm(EnergyTerm):
         conn_atoms: jax.Array,
         atom_is_real: jax.Array,
         dihedral_uaids: jax.Array,
+        mirror_per_type: Optional[jax.Array] = None,
     ) -> Tuple[jax.Array, jax.Array]:
         """Resolve and measure every torsion for every (pose, block).
+
+        ``mirror_per_type`` (``float[n_types]``, -1 or 1) negates the measured
+        torsions of a D-amino acid. The defaults that stand in for a
+        terminus's missing phi or psi are not negated: they are already the
+        point of the L library to read.
 
         Returns
         -------
@@ -782,32 +747,45 @@ class DunbrackEnergyTerm(EnergyTerm):
         c = gathered[..., 2, :]
         d = gathered[..., 3, :]
         dihedrals = dihedral_angle(a, b, c, d)  # [P, B, 6]
+        mirror = None if mirror_per_type is None else mirror_per_type[safe_bti]
+        return _library_torsions(dihedrals, valid_dihedral, mirror)
 
-        # Substitute upstream defaults for unresolved phi/psi:
-        # terminal residues (``N`` has no preceding C, ``C`` has no
-        # following N) get phi = -60 deg / psi = +60 deg, matching
-        # ``dunbrack_pose_score.impl.hh`` (PHI_DEFAULT/PSI_DEFAULT).
-        # Chi torsions stay at 0.0 for missing slots -- they are
-        # explicitly masked out below via ``valid_dihedral``.
-        phi_default = jnp.deg2rad(jnp.asarray(-60.0, dtype=dihedrals.dtype))
-        psi_default = jnp.deg2rad(jnp.asarray(60.0, dtype=dihedrals.dtype))
-        dihedrals = dihedrals.at[..., 0].set(
-            jnp.where(valid_dihedral[..., 0], dihedrals[..., 0], phi_default)
-        )
-        dihedrals = dihedrals.at[..., 1].set(
-            jnp.where(valid_dihedral[..., 1], dihedrals[..., 1], psi_default)
-        )
-        # Once phi/psi have defaults, treat them as valid for downstream
-        # lookups (their interpolated mean/sigma are still meaningful).
-        # Chi slots (indices 2..5) keep their original validity.
-        phipsi_valid = jnp.ones_like(valid_dihedral[..., :2])
-        valid_dihedral = jnp.concatenate(
-            [phipsi_valid, valid_dihedral[..., 2:]], axis=-1
-        )
 
-        # Replace invalid chi dihedrals with 0 so downstream math is stable.
-        dihedrals = jnp.where(valid_dihedral, dihedrals, 0.0)
-        return dihedrals, valid_dihedral
+def _library_torsions(
+    dihedrals: jax.Array, valid_dihedral: jax.Array, mirror: Optional[jax.Array] = None
+) -> Tuple[jax.Array, jax.Array]:
+    """The measured torsions ``[..., 6]`` as the library reads them, and
+    which of them count.
+
+    ``valid_dihedral`` ``[..., 6]`` marks the torsions that were measured and
+    ``mirror`` ``[...]`` is -1 for a D-amino acid, else 1.
+    """
+    if mirror is not None:
+        dihedrals = dihedrals * mirror[..., None].astype(dihedrals.dtype)
+
+    # Substitute upstream defaults for unresolved phi/psi:
+    # terminal residues (``N`` has no preceding C, ``C`` has no
+    # following N) get phi = -60 deg / psi = +60 deg, matching
+    # ``dunbrack_pose_score.impl.hh`` (PHI_DEFAULT/PSI_DEFAULT).
+    # Chi torsions stay at 0.0 for missing slots -- they are
+    # explicitly masked out below via ``valid_dihedral``.
+    phi_default = jnp.deg2rad(jnp.asarray(-60.0, dtype=dihedrals.dtype))
+    psi_default = jnp.deg2rad(jnp.asarray(60.0, dtype=dihedrals.dtype))
+    dihedrals = dihedrals.at[..., 0].set(
+        jnp.where(valid_dihedral[..., 0], dihedrals[..., 0], phi_default)
+    )
+    dihedrals = dihedrals.at[..., 1].set(
+        jnp.where(valid_dihedral[..., 1], dihedrals[..., 1], psi_default)
+    )
+    # Once phi/psi have defaults, treat them as valid for downstream
+    # lookups (their interpolated mean/sigma are still meaningful).
+    # Chi slots (indices 2..5) keep their original validity.
+    phipsi_valid = jnp.ones_like(valid_dihedral[..., :2])
+    valid_dihedral = jnp.concatenate([phipsi_valid, valid_dihedral[..., 2:]], axis=-1)
+
+    # Replace invalid chi dihedrals with 0 so downstream math is stable.
+    dihedrals = jnp.where(valid_dihedral, dihedrals, 0.0)
+    return dihedrals, valid_dihedral
 
 
 def _resolve_uaids_to_atom_indices(
@@ -817,6 +795,7 @@ def _resolve_uaids_to_atom_indices(
     inter_residue_connections: jax.Array,
     conn_atoms: jax.Array,
     atom_is_real: jax.Array,
+    xp=jnp,
 ) -> Tuple[jax.Array, jax.Array]:
     """Resolve unresolved-atom-ids to global atom indices inside a pose.
 
@@ -825,7 +804,7 @@ def _resolve_uaids_to_atom_indices(
     * If ``atom_idx >= 0``: the atom is intra-residue on the current
       block. Resolve via ``block_coord_offset + atom_idx``.
     * If ``atom_idx == -1`` and ``conn_id >= 0``: the atom lives on a
-      neighbouring residue. We look up the neighbour via
+      neighbouring residue. The neighbour is looked up via
       ``inter_residue_connections[pose, block, conn_id] ->
       (other_block, other_conn)`` and take the connection-atom of the
       other block. ``n_bonds_from_conn`` selects *which* atom walking
@@ -833,9 +812,9 @@ def _resolve_uaids_to_atom_indices(
       (the partner residue's directly bonded atom).
     * Otherwise invalid; marked as ``valid=False``.
 
-    For simplicity (and because phi/psi only ever cross a single
-    connection), we ignore ``n_bonds_from_conn > 0`` requests and just
-    use the connection atom of the partner residue. This matches
+    Because phi/psi only ever cross a single connection,
+    ``n_bonds_from_conn > 0`` is ignored and the connection atom of
+    the partner residue is used. This matches
     upstream phi/psi behaviour exactly because the connection atom
     *is* the partner's C (for phi) or N (for psi).
 
@@ -865,6 +844,9 @@ def _resolve_uaids_to_atom_indices(
         ``coords[P, :, :]``. ``-1`` for invalid entries.
     valid
         ``bool[P, B, D, 4]``.
+
+    ``xp`` is the array module the result is computed with: ``numpy`` for
+    arrays on the host.
     """
     P, B, D, _, _ = uaids.shape
     del _  # unused
@@ -880,7 +862,7 @@ def _resolve_uaids_to_atom_indices(
     bco = block_coord_offset[:, :, None, None]  # [P, B, 1, 1]
 
     # Intra-residue resolution: atom_offset + atom_idx.
-    intra_global = bco + jnp.where(is_intra, atom_ids, 0)
+    intra_global = bco + xp.where(is_intra, atom_ids, 0)
 
     # Inter-residue resolution: follow the connection.
     # For each (pose, block, dihedral, atom) with a conn_id >= 0:
@@ -889,16 +871,16 @@ def _resolve_uaids_to_atom_indices(
     #   partner_atom_in_block = conn_atoms[other_bt, other_conn]
     #   global_atom = block_coord_offset[pose, other_block] + partner_atom_in_block
 
-    safe_conn = jnp.where(conn_ids >= 0, conn_ids, 0)  # [P, B, D, 4]
+    safe_conn = xp.where(conn_ids >= 0, conn_ids, 0)  # [P, B, D, 4]
 
     # Gather irc entries per (pose, block, dihedral, atom, conn) -> (P, B, D, 4, 2).
     # inter_residue_connections has shape [P, B, C, 2].
-    # We need irc[pose, block, safe_conn] -> [P, B, D, 4, 2].
+    # Wanted: irc[pose, block, safe_conn] -> [P, B, D, 4, 2].
     # Build index helpers.
-    pose_idx = jnp.arange(P)[:, None, None, None]  # [P,1,1,1]
-    block_idx = jnp.arange(B)[None, :, None, None]  # [1,B,1,1]
-    pose_idx = jnp.broadcast_to(pose_idx, safe_conn.shape)
-    block_idx = jnp.broadcast_to(block_idx, safe_conn.shape)
+    pose_idx = xp.arange(P)[:, None, None, None]  # [P,1,1,1]
+    block_idx = xp.arange(B)[None, :, None, None]  # [1,B,1,1]
+    pose_idx = xp.broadcast_to(pose_idx, safe_conn.shape)
+    block_idx = xp.broadcast_to(block_idx, safe_conn.shape)
 
     irc_gather = inter_residue_connections[pose_idx, block_idx, safe_conn]
     other_block = irc_gather[..., 0]  # [P, B, D, 4]
@@ -907,11 +889,11 @@ def _resolve_uaids_to_atom_indices(
     # Mask: only treat as inter if the connection resolved.
     has_neighbour = (other_block >= 0) & is_inter
 
-    safe_other_block = jnp.where(other_block >= 0, other_block, 0)
-    safe_other_conn = jnp.where(other_conn >= 0, other_conn, 0)
+    safe_other_block = xp.where(other_block >= 0, other_block, 0)
+    safe_other_conn = xp.where(other_conn >= 0, other_conn, 0)
 
     other_bt = block_type_ind[pose_idx, safe_other_block]  # [P,B,D,4]
-    safe_other_bt = jnp.where(other_bt >= 0, other_bt, 0)
+    safe_other_bt = xp.where(other_bt >= 0, other_bt, 0)
 
     # Gather the partner's connection atom within its block type.
     partner_atom_in_block = conn_atoms[safe_other_bt, safe_other_conn]
@@ -919,15 +901,15 @@ def _resolve_uaids_to_atom_indices(
 
     # Global offset of the partner block inside this pose's coords.
     other_block_offset = block_coord_offset[pose_idx, safe_other_block]
-    inter_global = other_block_offset + jnp.where(
+    inter_global = other_block_offset + xp.where(
         partner_atom_in_block >= 0, partner_atom_in_block, 0
     )
 
     # Merge.
-    resolved = jnp.where(
+    resolved = xp.where(
         is_intra,
         intra_global,
-        jnp.where(is_inter & has_neighbour & partner_is_valid, inter_global, -1),
+        xp.where(is_inter & has_neighbour & partner_is_valid, inter_global, -1),
     )
 
     # Validity: must be intra, *or* inter with a real partner. Also
@@ -935,12 +917,7 @@ def _resolve_uaids_to_atom_indices(
     host_bti = block_type_ind[:, :, None, None]  # [P,B,1,1]
     host_valid = host_bti >= 0
     valid = (
-        host_valid
-        & (
-            is_intra
-            | (is_inter & has_neighbour & partner_is_valid)
-        )
-        & (resolved >= 0)
+        host_valid & (is_intra | (is_inter & has_neighbour & partner_is_valid)) & (resolved >= 0)
     )
 
     return resolved, valid
@@ -965,12 +942,33 @@ def _score_single_residue(
     """
     # --- fetch static block-type metadata (gather). -------------------- #
     safe_bti = jnp.where(block_type_ind >= 0, block_type_ind, 0)
-    aa = state.aa_table_ind[safe_bti]
-    n_chi = state.n_chi_per_type[safe_bti]
-    n_rot_chi = state.n_rotameric_chi_per_type[safe_bti]
-    is_sr = state.is_semirotameric_per_type[safe_bti]
+    return _score_residue(
+        dihedrals,
+        valid_dihedral,
+        block_type_ind >= 0,
+        state.aa_table_ind[safe_bti],
+        state.n_chi_per_type[safe_bti],
+        state.n_rotameric_chi_per_type[safe_bti],
+        state.is_semirotameric_per_type[safe_bti],
+        state,
+    )
 
-    valid = (block_type_ind >= 0) & (aa >= 0)
+
+def _score_residue(
+    dihedrals: Any,  # [6] radians (phi, psi, chi1..chi4), an array or a tuple of scalars
+    valid_dihedral: jax.Array,  # [6] bool
+    real: jax.Array,  # scalar bool
+    aa: jax.Array,  # scalar int
+    n_chi: jax.Array,  # scalar int
+    n_rot_chi: jax.Array,  # scalar int
+    is_sr: jax.Array,  # scalar bool
+    state: DunbrackTermState,
+) -> Tuple[jax.Array, jax.Array, jax.Array]:
+    """``(rot, rotdev, semirot)`` of one residue from what its block type
+    says: its row of the library ``aa`` (-1 for none), its chi counts and
+    whether it is semirotameric. ``real`` is False for a padding block. Reads
+    the library tables of ``state`` only."""
+    valid = real & (aa >= 0)
 
     # --- fetch per-AA library rows. ----------------------------------- #
     safe_aa = jnp.where(aa >= 0, aa, 0)
@@ -993,18 +991,19 @@ def _score_single_residue(
     chi_mask = chi_mask & chi_valid
 
     # --- rotamer-bin classification ----------------------------------- #
-    # Upstream's base-3 encoding. We compute it for the maximum #rot chi
-    # and then mask/truncate via n_rot_chi.
+    # Upstream's base-3 encoding, computed for the maximum #rot chi
+    # and then masked/truncated via n_rot_chi.
     rot_bin = _classify_rot_bin_masked(chis, n_rot_chi)
     # Map bin -> table row.
-    ri2ti_for_aa = state.rotind2tableind[safe_aa]
-    # Clamp bin index to table length for safety.
-    safe_bin = jnp.clip(rot_bin, 0, ri2ti_for_aa.shape[0] - 1)
-    rot_row = ri2ti_for_aa[safe_bin]
+    # Clamp bin index to table length for safety. The tables are read
+    # flattened, at one computed position: see jtmol.numeric.bspline.
+    n_bins = state.rotind2tableind.shape[1]
+    safe_bin = jnp.clip(rot_bin, 0, n_bins - 1)
+    rot_row = state.rotind2tableind.reshape(-1)[safe_aa * n_bins + safe_bin]
     rot_row_valid = rot_row >= 0
     safe_rot_row = jnp.where(rot_row_valid, rot_row, 0)
 
-    # --- dunbrack_rot: bilinear interp of -log P table ---------------- #
+    # --- dunbrack_rot: bicubic B-spline of the -log P table ----------- #
     # Upstream (``dunbrack_pose_score.impl.hh`` line 272) skips the rot
     # energy entirely for semirotameric residues -- their
     # ``block_rotameric_index`` is -1, gating the whole
@@ -1012,13 +1011,12 @@ def _score_single_residue(
     # semirotameric residue is scored by the separate ``semirot`` table
     # which already encodes ``-log P(chi_last | rotameric-bin, phi, psi)``,
     # so adding a rotameric -log P on top would double-count the rotamer
-    # prior. We replicate that gate here.
-    nlp_table = state.rot_neglnprob_table[safe_aa, safe_rot_row]  # [N_phi, N_psi]
+    # prior. The same gate is applied here.
     fi = _frac_index(phi, bb_start[0], bb_step[0], bb_period[0])
     fj = _frac_index(psi, bb_start[1], bb_step[1], bb_period[1])
     # nlp_table ships as bicubic B-spline coefficients (produced at setup
     # time from the raw -log P samples); use the matching interpolator.
-    rot_score = _bicubic_bspline_interpolate(nlp_table, fi, fj)
+    rot_score = spline_at(state.rot_neglnprob_table, (fi, fj), 3, (safe_aa, safe_rot_row))
     rot_score = jnp.where(valid & rot_row_valid & ~is_sr, rot_score, 0.0)
 
     # --- dunbrack_rotdev: Gaussian chi penalty ------------------------ #
@@ -1026,24 +1024,22 @@ def _score_single_residue(
     # *coefficients* (see ``_stack_rotameric_tables`` and
     # ``dunbrack/params.py::_calculate_rot_mean_coeffs``). Match that with
     # a bicubic B-spline evaluator at score time.
-    mean_tables = state.rot_mean_table[safe_aa, safe_rot_row]  # [max_nchi, Nphi, Npsi]
-    sdev_tables = state.rot_sdev_table[safe_aa, safe_rot_row]  # [max_nchi, Nphi, Npsi]
-
-    chi_means = jax.vmap(lambda t: _bicubic_bspline_interpolate(t, fi, fj))(
-        mean_tables
-    )  # [max_nchi]
-    chi_sigmas = jax.vmap(lambda t: _bicubic_bspline_interpolate(t, fi, fj))(
-        sdev_tables
-    )
-    rotdev_score = dunbrack_rotdev_score(
-        chis,
-        chi_means,
-        chi_sigmas,
-        chi_mask=chi_mask,
-    )
+    per_chi = lambda table: jax.vmap(
+        lambda chi: spline_at(table, (fi, fj), 3, (safe_aa, safe_rot_row, chi))
+    )(jnp.arange(_MAX_N_CHI, dtype=jnp.int32))
+    chi_means = per_chi(state.rot_mean_table)  # [max_nchi]
+    chi_sigmas = per_chi(state.rot_sdev_table)
+    if isinstance(chis, tuple):  # one chi at a time, so that nothing is reduced
+        one = lambda x, i: x[i].reshape(1)
+        rotdev_score = sum(
+            dunbrack_rotdev_score(*(one(x, i) for x in (chis, chi_means, chi_sigmas, chi_mask)))
+            for i in range(_MAX_N_CHI)
+        )
+    else:
+        rotdev_score = dunbrack_rotdev_score(chis, chi_means, chi_sigmas, chi_mask=chi_mask)
     rotdev_score = jnp.where(valid & rot_row_valid, rotdev_score, 0.0)
 
-    # --- dunbrack_semirot: trilinear interp ---------------------------- #
+    # --- dunbrack_semirot: tricubic B-spline --------------------------- #
     sr_ind = state.semirot_index_for_aa[safe_aa]
     sr_valid = is_sr & (sr_ind >= 0)
     safe_sr_ind = jnp.where(sr_valid, sr_ind, 0)
@@ -1056,33 +1052,32 @@ def _score_single_residue(
     # from the rotameric-table row index (``rot_row``). Dispatch
     # through a dedicated ``semirot_rotind2tableind`` built from
     # ``lib.rotameric_chi_rotamers``.
-    sr_ri2ti_for_aa = state.semirot_rotind2tableind[safe_aa]
-    safe_sr_bin = jnp.clip(rot_bin, 0, sr_ri2ti_for_aa.shape[0] - 1)
-    sr_table_row_raw = sr_ri2ti_for_aa[safe_sr_bin]
+    n_sr_bins = state.semirot_rotind2tableind.shape[1]
+    safe_sr_bin = jnp.clip(rot_bin, 0, n_sr_bins - 1)
+    sr_table_row_raw = state.semirot_rotind2tableind.reshape(-1)[safe_aa * n_sr_bins + safe_sr_bin]
     sr_row_valid_sr = sr_table_row_raw >= 0
-    sr_table_row = jnp.clip(
-        sr_table_row_raw, 0, state.semirot_table.shape[1] - 1
-    )
+    sr_table_row = jnp.clip(sr_table_row_raw, 0, state.semirot_table.shape[1] - 1)
     sr_table_row = jnp.where(sr_valid & sr_row_valid_sr, sr_table_row, 0)
 
-    sr_table = state.semirot_table[safe_sr_ind, sr_table_row]  # [Nphi, Npsi, Nchi]
-    # The last chi is at index (n_chi - 1).
-    last_chi_idx = jnp.clip(n_chi - 1, 0, _MAX_N_CHI - 1)
-    chi_last = chis[last_chi_idx]
-    chi_last_valid = chi_valid[last_chi_idx]
+    # The last chi is at index (n_chi - 1). It is picked by selection: the
+    # reverse pass of an indexed read is a scatter.
+    last = jnp.clip(n_chi - 1, 0, _MAX_N_CHI - 1)
+    chi_last, chi_last_valid = chis[_MAX_N_CHI - 1], chi_valid[_MAX_N_CHI - 1]
+    for i in range(_MAX_N_CHI - 2, -1, -1):
+        chi_last = jnp.where(last == i, chis[i], chi_last)
+        chi_last_valid = jnp.where(last == i, chi_valid[i], chi_last_valid)
 
     sr_score = dunbrack_semirot_score(
         phi,
         psi,
         chi_last,
-        sr_table,
+        state.semirot_table,
         sr_start,
         sr_step,
         sr_period,
+        lead=(safe_sr_ind, sr_table_row),
     )
-    sr_score = jnp.where(
-        valid & sr_valid & sr_row_valid_sr & chi_last_valid, sr_score, 0.0
-    )
+    sr_score = jnp.where(valid & sr_valid & sr_row_valid_sr & chi_last_valid, sr_score, 0.0)
 
     return rot_score, rotdev_score, sr_score
 
@@ -1092,8 +1087,8 @@ def _classify_rot_bin_masked(chis: jax.Array, n_rot_chi: jax.Array) -> jax.Array
 
     ``classify_rotamer_bin`` in :mod:`.potentials` takes a static int
     for the chi count. Here the count is data-dependent (different
-    block types in the same pose), so we unroll over ``_MAX_N_CHI``
-    and mask with ``i < n_rot_chi``.
+    block types in the same pose), so the loop is unrolled over ``_MAX_N_CHI``
+    and masked with ``i < n_rot_chi``.
     """
     deg120 = jnp.deg2rad(120.0)
 

@@ -1,189 +1,144 @@
-# Parity vs upstream tmol
+# Parity with tmol 1.0.0
 
-These numbers are verified before tagging a release. Forward energies are
-compared against upstream's per-term `test_whole_pose_scoring_10.yaml`
-goldens in `tmol/tests/data/term_baselines/`. Gradients are compared
-against `torch.autograd.grad` on the same per-term forward, in float64,
-on 1ubq.
+jtmol is compared with tmol v1.0.0 term by term on identical atoms. Both
+score the unweighted terms of `beta2016.sfxn` in float64. A term agrees when
+the two energies are within 1e-3 absolute or 1e-5 relative.
 
-## Forward energy on 1ubq (all 20 channels)
+## Proteins, exact coordinates
 
-| Term | jtmol | upstream | abs err | % err |
-|---|---:|---:|---:|---:|
-| fa_ljatr | -417.0235 | -417.0236 | 0.0001 | 0.000% |
-| fa_ljrep |  240.7137 |  240.7147 | 0.0010 | 0.000% |
-| fa_lk    |  298.2766 |  298.2765 | 0.0000 | 0.000% |
-| fa_elec  | -134.0211 | -134.0211 | 0.0000 | 0.000% |
-| hbond    |  -55.6756 |  -55.6756 | 0.0000 | 0.000% |
-| rama     |  -12.7434 |  -12.7434 | 0.0000 | 0.000% |
-| omega    |    4.1002 |    4.1003 | 0.0001 | 0.003% |
-| dunbrack_rot     |   70.6497 |   70.6497 | 0.0000 | 0.000% |
-| dunbrack_rotdev  |  240.3102 |  240.3101 | 0.0001 | 0.000% |
-| dunbrack_semirot |   99.6609 |   99.6609 | 0.0000 | 0.000% |
-| cart_lengths     |   37.7637 |   37.7623 | 0.0014 | 0.004% |
-| cart_angles      |  183.5697 |  183.5697 | 0.0000 | 0.000% |
-| cart_torsions    |   46.0236 |   46.0236 | 0.0000 | 0.000% |
-| cart_impropers   |    9.4305 |    9.4305 | 0.0000 | 0.000% |
-| cart_hxltorsions |   47.4197 |   47.4197 | 0.0000 | 0.000% |
-| lk_ball_iso |  422.0394 |  422.0396 | 0.0001 | 0.000% |
-| lk_ball     |  172.1964 |  172.1964 | 0.0000 | 0.000% |
-| lk_bridge   |    1.5786 |    1.5786 | 0.0000 | 0.000% |
-| lk_bridge_uncpl | 10.9946 |  10.9946 | 0.0000 | 0.000% |
-| ref         |  -41.2750 |  -41.2750 | 0.0000 | 0.000% |
+`scripts/parity_vs_tmol.py` has tmol load each PDB, score it and write the
+atoms it scored with their coordinates at full precision. jtmol loads those
+atoms, takes the coordinates and scores. The energies of 1UBQ:
 
-Every channel forward-matches upstream at float32-level agreement
-(~1e-4–1e-5 relative) on 1ubq.
+| Term | jtmol | tmol 1.0.0 | diff |
+|---|---:|---:|---:|
+| cart_angles | 182.6671 | 182.6671 | 0.0000 |
+| cart_hxltorsions | 19.9015 | 19.9015 | 0.0000 |
+| cart_impropers | 15.0259 | 15.0259 | 0.0000 |
+| cart_lengths | 37.7944 | 37.7945 | -0.0001 |
+| cart_torsions | 24.6997 | 24.6997 | 0.0000 |
+| disulfide | 0.0000 | 0.0000 | 0.0000 |
+| dunbrack_rot | 70.6497 | 70.6497 | 0.0000 |
+| dunbrack_rotdev | 240.3102 | 240.3101 | 0.0000 |
+| dunbrack_semirot | 89.2766 | 89.2766 | 0.0000 |
+| fa_elec | -146.6252 | -146.6252 | 0.0000 |
+| fa_ljatr | -415.4492 | -415.4492 | 0.0000 |
+| fa_ljrep | 229.2508 | 229.2508 | 0.0000 |
+| fa_lk | 301.0035 | 301.0035 | 0.0000 |
+| gen_torsions | 0.0000 | 0.0000 | 0.0000 |
+| hbond | -60.0213 | -60.0213 | 0.0000 |
+| lk_ball | 171.8550 | 171.8550 | 0.0000 |
+| lk_ball_iso | 420.9607 | 420.9607 | 0.0000 |
+| lk_bridge | 1.5315 | 1.5315 | 0.0000 |
+| lk_bridge_uncpl | 9.9105 | 9.9105 | 0.0000 |
+| metal_coordination | 0.0000 | 0.0000 | 0.0000 |
+| na_torsion | 0.0000 | 0.0000 | 0.0000 |
+| na_torsion_well | 0.0000 | 0.0000 | 0.0000 |
+| omega | 4.1002 | 4.1003 | 0.0000 |
+| rama | -4.5828 | -4.5828 | 0.0000 |
+| ref | -41.2750 | -41.2750 | 0.0000 |
 
-## Gradient on 1ubq (max elementwise diff vs upstream, float64)
+The largest gap over the terms, per structure:
 
-| Term | max\|dg\| | Note |
-|---|---:|---|
-| fa_ljatr, fa_ljrep, fa_lk, fa_elec | < 1e-5 | autodiff |
-| hbond | < 1e-5 | autodiff |
-| rama  | < 1e-5 | autodiff |
-| dunbrack_rot, dunbrack_semirot | < 1e-5 | autodiff |
-| lk_ball_iso, lk_ball, lk_bridge | < 1e-5 | autodiff |
-| ref, cart_lengths, cart_impropers | 0 / < 1e-5 | autodiff |
-| cart_angles | 1.8e-13 | autodiff (inter-residue params) |
-| omega | 9.4e-5 | custom-JVP at the cubic-Hermite kink |
-| cart_torsions | 8.6e-10 | custom-JVP at the kink |
-| cart_hxltorsions | < 1e-3 | custom-JVP at the kink |
-| dunbrack_rotdev | 2.7e-4 | float32 bspline-adjoint floor (see below) |
-| lk_bridge_uncpl | 0.16 | upstream's hand-written CUDA adjoint is incorrect here, see [UPSTREAM_BUG_LK_BRIDGE_UNCPL.md](UPSTREAM_BUG_LK_BRIDGE_UNCPL.md). jtmol matches FD, upstream doesn't |
+| Structure | Atoms | Largest gap | Term |
+|---|---:|---:|---|
+| 1ubq | 1231 | 0.0001 | cart_lengths |
+| 1qys | 1477 | 0.0000 |  |
+| 3plc | 820 | 0.0000 |  |
+| 1R21 | 1615 | 0.0000 |  |
+| 1CGI | 4428 | 0.0001 | cart_angles |
 
-A few notes on the entries that aren't pure autodiff:
+1CGI is a complex of two chains. The others are single chains, and 3PLC has
+disulfides. The gradient of every term agrees within 1.3e-4 on 1UBQ, 3PLC
+and the DNA duplex 1BNA (`scripts/parity_vs_tmol.py --grad`).
 
-- **omega, cart_torsions, cart_hxltorsions** all evaluate cubic-Hermite
-  interpolants whose `dE/dx` upstream computes analytically through
-  the BAH-frame Jacobian (Blondel & Karplus 1996). At the
-  interpolation knots the autodiff path picks the wrong one-sided
-  derivative by ~5e-3, so jtmol uses `@jax.custom_jvp` rules that
-  reproduce upstream's analytical derivative exactly.
+## Other chemistry
 
-- **dunbrack_rotdev** evaluates the chi mean / sigma tables through the
-  same Thévenaz-Blu-Unser bicubic B-spline as upstream (via
-  `_bicubic_bspline_interpolate` over bspline-prefiltered coefficients).
-  The ~2.7e-4 gradient residual is the float32-internal-adjoint floor
-  shared by the cubic-Hermite / bspline kink terms (entry 5), not an
-  interpolation-scheme difference.
+For these structures jtmol reads the PDB file tmol 1.0.0 wrote, which keeps
+three decimals of the coordinates, and both score that file. jtmol builds the
+same residue types as tmol on every one of them. In the name of a doubly
+patched metal donor the two tags can come in another order (see
+[PORT_NOTES.md](PORT_NOTES.md)).
 
-- **lk_bridge_uncpl** disagrees with upstream by 0.16 kcal/mol/Å at
-  the carbonyl-O atoms of sp2 backbone acceptors on 1ubq (GLN-1,
-  GLN-61). jtmol's `jax.grad` gradient matches central finite-difference
-  of upstream's *own* forward to 1e-9; upstream's hand-written CUDA
-  adjoint does not.
+| Structure | Atoms | Largest gap over the terms | `metal_coordination` |
+|---|---:|---:|---:|
+| the 1YJO zinc peptide, D residues with disulfides, AIB helix, deprotonated LYS, TYR, HIS and CYS | 1057 | 4.9e-05 | 19.6366 |
+| the mirror image of 6DMZ, 41 D residues | 732 | 3.4e-05 | 0.0000 |
+| the mirror image of 1UBQ, with deprotonated residues | 1227 | 5.9e-05 | 0.0000 |
+| AIB helix (9BZT) | 139 | 1.1e-05 | 0.0000 |
+| 1UBQ with deprotonated LYS, TYR and HIS | 1227 | 5.9e-05 | 0.0000 |
+| zinc on a C-terminal carboxylate (1YJO) | 106 | 9.0e-06 | 19.6366 |
+| four zinc ions on a dipeptide, two of them on one oxygen | 37 | 7.5e-06 | 1.3473 |
+| iron on four cysteines, three sodium ions | 833 | 1.3e-05 | 2.0316 |
+| two Fe4S4 clusters (2FDN) | 747 | 6.5e-05 | 47.7521 |
+| two Fe4S4 clusters (1FDN) | 747 | 4.8e-05 | 42.2835 |
+| Fe2S2 cluster (6E6R) | 839 | 6.5e-05 | 37.3219 |
+| blue copper site and a sodium ion (2OV0) | 1608 | 8.2e-05 | 4.5516 |
+| nitrogenase P-cluster on six cysteines (7ADR) | 1819 | 9.8e-05 | 57.2448 |
+| oxo-bridged di-iron cluster (2MHR) | 1933 | 8.7e-05 | 4.7315 |
+| copper, zinc and sodium ions (3F7L) | 2162 | 7.3e-05 | 24.2541 |
+| magnesium ion and a magnesium fluoride cluster (6H8Z) | 3402 | 1.5e-04 | 327.0461 |
+| two CuA centres and two zinc ions (2CUA) | 3938 | 2.4e-04 | 81.6524 |
+| tetrahedral zinc (3KS3) | 4059 | 1.6e-04 | 0.5827 |
+| calcium ion (2FVY) | 4633 | 3.4e-04 | 1.9982 |
+| Z-DNA with cobalt hexammine (1DN8) | 159 | 2.4e-04 | 0.0000 |
+| protein with DNA, RNA and two magnesium ions (2G8F) | 2552 | 5.1e-05 | 38.2829 |
+| RNA with five magnesium ions (7EOH without its GDP cap and its ligand) | 1579 | 5.6e-05 | 1.0639 |
 
-All five categories of expected mismatch with the live upstream wheel
-are catalogued in [`UPSTREAM_BUGS.md`](UPSTREAM_BUGS.md), including
-the `cart_lengths` / `cart_angles` kernel zeros (entry 2), the
-`set_weight(_, 0)` AttributeError (entry 3), the CYD param hash-miss
-that jtmol deliberately replicates (entry 4), and the cubic-Hermite kink
-float32-internal-adjoint floor that explains the ~1e-4 grad residual
-on `omega` / `cart_torsions` / `cart_impropers` / `cart_hxltorsions` /
-`dunbrack_rotdev` (entry 5).
+The two modified residues of 7EOH need ligand preparation and are left out
+of this table. [LIGANDS.md](LIGANDS.md) covers prepared residues.
 
-### The residual ~1e-4 gradient gap on the multi-PDB panel
+## Packer and loads with hydrogen placement
 
-`docs/UPSTREAM_PARITY.md` flags 9 cells as gradient-FAIL on the
-five-PDB panel where the max element-wise diff sits in the ~5e-5 to
-~1e-4 range, just above the `atol=1e-5 + rtol=1e-3 * |g_ref|`
-threshold for gradient elements whose magnitude is below ~0.1:
+For a repack with Dunbrack, fixed-conformer and include-current samplers on
+the atoms tmol 1.0.0 scored, jtmol builds tmol's rotamers, and every entry of
+the one-body and two-body rotamer energy tables of every term agrees within
+1e-3 absolute or 1e-5 relative:
 
-* `omega` on 1qys / 1r21 / 6DMZ_A (1.19e-04 / 5.7e-05 / 5.9e-05)
-* `cart_torsions` on 1r21 (9e-06; passes by default rule but borderline)
-* `cart_impropers` on 1qys (5.4e-05)
-* `dunbrack_rotdev` on 1qys / 6DMZ_A (~1e-4 each)
-* `cart_torsions` on 1ubq (3.7e-05; borderline)
+| Structure | Rotamers jtmol / tmol | Largest coordinate gap (Å) | Energy entries that disagree |
+|---|---:|---:|---:|
+| zinc on a C-terminal carboxylate (1YJO) | 308 / 308 | 3.8e-06 | 0 |
+| the mirror image of 6DMZ, all D residues | 1308 / 1308 | 6.7e-06 | 0 |
 
-The root cause is float32 roundoff in jtmol's outer scoring path, not in
-the dihedral primitive:
+A default load places hydrogens with the packer. The deposited files have
+no hydrogens. jtmol and tmol 1.0.0 place them at the same positions, and
+tmol scores the structure jtmol loaded the same as the one it loaded
+itself:
 
-1. **The formula is bit-exact against upstream in float64.** The
-   `@jax.custom_jvp` rules in `jtmol/score/common/geom.py` for
-   `dihedral_angle` (Blondel-Karplus 1996) and `pt_interior_angle`
-   match upstream's `dihedral_angle<Real>::V_dV` /
-   `pt_interior_angle::V_dV` in `tmol/tmol/score/common/geom.hh`
-   term-by-term. On random 4-atom quads with non-degenerate geometry,
-   jtmol's analytical adjoint agrees with the upstream formula to
-   ~1e-16 in float64, and 5-point central FD of jtmol's own forward
-   agrees with both to ~1e-10.
+| Structure | Hydrogens within 0.01 Å of tmol's | Total in tmol, jtmol's load / tmol's load |
+|---|---:|---:|
+| zinc on a C-terminal carboxylate (1YJO) | 45 of 45 | 30.314 / 30.314 |
+| iron on four cysteines | 392 of 392 | 19.129 / 19.129 |
+| the mirror image of 6DMZ, all D residues | 356 of 356 | 93.382 / 93.382 |
 
-2. **The gap is float32 roundoff in the outer scoring path.** The
-   upstream-parity harness loads poses with `pose_stack_from_pdb`
-   (float32 coords) on the jtmol side and `.double()` on the torch
-   side. Even with `jax_enable_x64=True`, JAX preserves input dtype, so
-   `jax.grad(score)` runs in float32 throughout the cubic-Hermite
-   spring, the bspline interpolation, and the harmonic `K * offset`
-   multiplication. Upstream computes the entire gradient in float64
-   then casts to float32 at the very end. For gradients with magnitude
-   ~10 kcal/mol/Å (typical for omega's `2*K*offset` adjoint near the
-   peptide-bond strain), float32 accumulator roundoff is ~1e-6 absolute
-   per op; over the dozen ops that chain together this matches the
-   observed ~1e-5 to ~1e-4 diff. Running the same `jax.grad(score)` on
-   float64-promoted coords reproduces a ~5e-5 diff against the harness's
-   float32 path, the same magnitude as the jtmol-vs-upstream gap.
-   Promoting only the `geom.py` primitives to float64 does not close
-   the gap: the kink-sensitive multiplications downstream of the
-   dihedral primitive (bspline, K-spring, sigma-offset chain) still run
-   in float32 and dominate the roundoff budget.
+## Gradients and the other scoring paths
 
-3. **float64 is not the loader default.** Promoting `pose.coords` to
-   float64 doubles the memory footprint of every PoseStack (the
-   dominant cost for the multi-PDB benchmarks and the JIT cache key for
-   `vmap`-batched scoring) for a diagnostic-only payoff. Scoring quality
-   on optimization loops (relax, packer, kinematic minimisation) is
-   unaffected by a 5e-5 absolute gradient residual at the per-atom
-   level.
+The tests under `jtmol/tests/` hold reference values computed by tmol 1.0.0:
 
-4. **Tolerance for the kink-sensitive class.** For the five terms whose
-   adjoint chains a `dihedral_angle::V_dV` or `pt_interior_angle::V_dV`
-   into a cubic-Hermite / bspline / harmonic spring (`omega`,
-   `cart_torsions`, `cart_impropers`, `cart_hxltorsions`,
-   `dunbrack_rotdev`), the harness's `rtol=1e-3` is tighter than the
-   float32-vs-float64 noise floor on the cross-framework comparison. A
-   per-term `rtol=1e-2` (or an element-wise `atol=2e-4` on these five
-   terms) absorbs the roundoff and passes all 9 currently-flagged cells
-   without loosening the parity criterion for the 14 other terms, whose
-   adjoint stays in a single numerically-clean path and continues to
-   pass at `rtol=1e-3`. The harness is left at `rtol=1e-3` so the cells
-   still catch any future regression in either the Blondel-Karplus
-   formula or the cubic-Hermite chaining — a genuine change to these
-   terms (e.g. an upstream CUDA-kernel change) shows up as a diff much
-   larger than 1e-4. To reproduce the parity numbers exactly, run the
-   pose loader in float64; the `_jax_energy_and_grad` helper in
-   `scripts/run_upstream_parity.py` is the harness-level location where
-   `pose.coords.astype(jnp.float64)` closes the gap.
+| Test file | Compared with tmol 1.0.0 |
+|---|---|
+| `test_tmol_1_0_parity.py` | energies of a peptide with `beta2016.sfxn` and `beta_soft.sfxn` |
+| `test_nucleic_acids.py` | residue types, energies and the gradient of every term on DNA, RNA and a protein-DNA interface |
+| `test_chem_res_parity.py` | residue types and energies with metals, D residues, AIB and deprotonated residues; the gradient of `metal_coordination` |
+| `test_block_pair.py`, `test_metal_scoring_paths.py` | energies per pair of residues, on a peptide and on metal sites |
+| `test_metal_scoring_paths.py` | a protein stacked with a metal-site structure; repack rotamers of D residues and of a metal site |
+| `test_pack.py` | the packer task, rotamers and rotamer energies of a peptide; hydrogens placed at load |
 
-## Multi-PDB
+`jtmol.fast_scorer` is tested against the dense `ScoreFunction` in
+`test_nonbonded_fast.py` and, for a metal cluster, ions, D residues and DNA,
+in `test_metal_scoring_paths.py`.
 
-Cross-validated on the panel (1ubq, 1qys, 1r21, 3plc, 6DMZ_A)
-including the disulfide-rich folds. See
-[MULTI_PDB_PARITY.md](MULTI_PDB_PARITY.md). 1BL8 is deferred.
-Upstream itself refuses to load it (`missing non-leaf atom CG on
-residue 4 ARG`).
+## Reproducing the tables
 
-Multi-chain interface PDBs (1CGI, 1PRG, 7OPB) are covered separately
-in [MULTI_CHAIN_PARITY.md](MULTI_CHAIN_PARITY.md). On those, residue
-counts match upstream but jtmol currently concatenates chains into a
-single PoseStack instead of detecting the inter-chain break, so
-the inter-chain count-pair and per-term totals diverge from upstream;
-that is a known gap, not a numerical regression.
-
-## Reproducing the table
+tmol pins a biotite that jtmol is not tested on, so each program runs in its
+own environment and they exchange files:
 
 ```bash
-PYTHONPATH=.:tmol python scripts/run_upstream_parity.py
+python scripts/parity_vs_tmol.py --backend tmol  --out DIR            # tmol's environment
+python scripts/parity_vs_tmol.py --backend jtmol --out DIR            # jtmol's environment
 ```
 
-This writes `docs/UPSTREAM_PARITY.md` and
-`docs/upstream_parity_results.csv`. Exit code mirrors pytest (0 on
-all-pass, 1 on any failure). It takes about an hour on CPU because it
-imports upstream torch tmol and runs every channel on every PDB, so it
-is not meant for an inner loop.
-
-> **Note on `docs/UPSTREAM_PARITY.md`.** That file is the harness's
-> last-run snapshot and can lag this page: it may report FAILs on terms
-> that are bit-exact here (e.g. `cart_angles`) because it predates later
-> custom-JVP closures. This hand-maintained PARITY.md is the canonical
-> status for 1ubq; the harness snapshot is informative but may be stale
-> on the gradient column until the full harness is re-run.
+With `--grad` both sides also write and compare the gradient of every term.
+`scripts/block_pair_parity_vs_tmol.py` does the same for the energies per
+pair of residues, and `scripts/pack_parity/` holds the scripts for the
+packer and for loads.

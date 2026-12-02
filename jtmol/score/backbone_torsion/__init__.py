@@ -4,11 +4,11 @@ JAX port of :mod:`tmol.score.backbone_torsion`. The term computes two
 score channels that both live on the residue ``i`` / ``(phi_i, psi_i,
 omega_i)`` triple:
 
-* :data:`ScoreType.rama` — bilinear lookup in a per-AA ``[n_phi, n_psi]``
+* :data:`ScoreType.rama` - bicubic B-spline lookup in a per-AA ``[n_phi, n_psi]``
   Ramachandran energy grid (kcal/mol).
-* :data:`ScoreType.omega` — harmonic penalty around a bb-dependent
+* :data:`ScoreType.omega` - harmonic penalty around a bb-dependent
   ``omega0(phi, psi)`` with spring constant ``k(phi, psi)``, also
-  obtained from a bilinear ``(phi, psi)`` lookup.
+  obtained from a bicubic B-spline ``(phi, psi)`` lookup.
 
 Public surface:
 
@@ -19,11 +19,9 @@ Public surface:
 * :class:`~jtmol.score.backbone_torsion.omega.OmegaParams`
 * :class:`~jtmol.score.backbone_torsion.backbone_torsion_energy_term.BackboneTorsionEnergyTerm`
 
-Internal kernels (bilinear interpolation, angle wrapping, the raw
-``rama_potential`` / ``omega_potential`` functions) live in
-:mod:`~jtmol.score.backbone_torsion.potentials` and are re-exported
-here for callers that just want the numerics without the pose-stack
-plumbing.
+The raw ``rama_potential`` kernel lives in
+:mod:`~jtmol.score.backbone_torsion.potentials` and is re-exported here
+for callers that want the numerics without the pose-stack plumbing.
 """
 
 from __future__ import annotations
@@ -37,12 +35,7 @@ from jtmol.score.backbone_torsion.omega import (
     OmegaParams,
     omega_score,
 )
-from jtmol.score.backbone_torsion.potentials import (
-    bilinear_interpolate,
-    omega_potential,
-    rama_potential,
-    wrap_angle,
-)
+from jtmol.score.backbone_torsion.potentials import rama_potential
 from jtmol.score.backbone_torsion.rama import (
     RamaDatabaseAccess,
     rama_score,
@@ -55,10 +48,7 @@ __all__ = [
     "OmegaBBDepDatabaseAccess",
     "OmegaParams",
     "RamaDatabaseAccess",
-    "bilinear_interpolate",
-    "omega_potential",
     "omega_score",
     "rama_potential",
     "rama_score",
-    "wrap_angle",
 ]

@@ -1,216 +1,152 @@
-"""Constraint energy term (pure JAX).
+"""Constraint energy term.
 
-Upstream reference: :mod:`tmol.score.constraint.constraint_energy_term`.
-The torch version dispatches between several constraint functional forms
-(``harmonic``, ``harmonic_coordinate``, ``bounded``, ``circularharmonic``)
-and tracks rotamer-aware atom bookkeeping (block indices, per-block
-rotamer expansion, sparse per-block-pair output).
-
-For the JAX port we take the simplest path that covers the use case
-:func:`FastRelax` cares about: **coordinate constraints** that tether
-specific (pose, atom) locations back to target 3-D coordinates with a
-linear-above-tolerance harmonic penalty.
-
-A single :class:`ConstraintSet` pytree carries everything the term
-needs:
-
-* ``target_coords``  ``float32[n_constraints, 3]``
-* ``atom_indices``   ``int32[n_constraints, 2]`` -- ``(pose_ind, atom_ind)``
-* ``k``              ``float32[n_constraints]``  -- spring constant
-* ``tol``            ``float32[n_constraints]``  -- flat-bottom tolerance
-
-The penalty for constraint ``i`` is::
-
-    penalty_i = 0.5 * k_i * max(0, |coords[pose_i, atom_i] - target_i| - tol_i) ** 2
-
-Energies are summed per-pose and returned under
-``ScoreType.constraint``. The term is jit / grad safe: no Python
-branching on traced values, all gathers use standard ``jnp`` indexing,
-and the empty-constraint case (``n_constraints == 0``) produces a zero
-vector of the right shape automatically.
+Port of ``tmol/score/constraint/_constraint_energy_term.py``. Scores the
+:class:`~jtmol.pose.constraint_set.ConstraintSet` attached to a pose stack and
+reports the per-pose sum under ``ScoreType.constraint``. The four functional
+forms are static methods of :class:`ConstraintEnergyTerm`; any JAX-traceable
+callable with the same signature can be used instead.
 """
 
 from __future__ import annotations
 
+import math
 from typing import Any, Optional
 
 import jax
 import jax.numpy as jnp
+import numpy as np
 
+from jtmol.score.common.geom import _safe_norm, dihedral_angle
 from jtmol.score.energy_term import EnergyTerm
 from jtmol.score.score_types import ScoreType
 from jtmol.types import pytree_dataclass
 
 
-# --------------------------------------------------------------------- #
-# ConstraintSet pytree                                                  #
-# --------------------------------------------------------------------- #
-
-
 @pytree_dataclass
-class ConstraintSet:
-    """Flat container for a bag of coordinate constraints.
+class ConstraintState:
+    """Constraints of one pose stack, sorted so each function owns a slice.
 
-    All fields are ``jax.Array`` leaves, so the whole object flows
-    through ``jit`` / ``vmap`` / ``grad`` as a pytree. The leading
-    ``n_constraints`` dimension may be zero; every reduction in the
-    scoring path returns zeros in that case.
-
-    Fields
-    ------
-    target_coords : float32[n_constraints, 3]
-        Target 3-D coordinate each atom is tethered to.
-    atom_indices : int32[n_constraints, 2]
-        ``(pose_ind, atom_ind)`` pair identifying the constrained atom
-        inside ``PoseStack.coords``. ``atom_ind`` is the flat index into
-        a pose's coord slab (i.e. ``block_coord_offset[pose, block] +
-        local_atom_ind``).
-    k : float32[n_constraints]
-        Spring constant for the harmonic penalty.
-    tol : float32[n_constraints]
-        Flat-bottom tolerance. Distances below this incur no penalty.
+    pose: ``int32[n]`` pose of each constraint.
+    atom_index: ``int32[n, 4]`` index into the pose's coordinate slab; 0 in
+        unused slots.
+    params: ``float32[n, n_params]``.
+    function_slices: ``(function, start, stop)`` row ranges.
     """
 
-    target_coords: jax.Array
-    atom_indices: jax.Array
-    k: jax.Array
-    tol: jax.Array
-
-    # ------------------------------------------------------------- #
-    # Convenience constructors                                      #
-    # ------------------------------------------------------------- #
-
-    @classmethod
-    def empty(cls) -> "ConstraintSet":
-        """An empty constraint set (no penalties, any pose stack)."""
-        return cls(
-            target_coords=jnp.zeros((0, 3), dtype=jnp.float32),
-            atom_indices=jnp.zeros((0, 2), dtype=jnp.int32),
-            k=jnp.zeros((0,), dtype=jnp.float32),
-            tol=jnp.zeros((0,), dtype=jnp.float32),
-        )
-
-    @property
-    def n_constraints(self) -> int:
-        return int(self.atom_indices.shape[0])
-
-
-# --------------------------------------------------------------------- #
-# ConstraintEnergyTerm                                                  #
-# --------------------------------------------------------------------- #
+    pose: np.ndarray
+    atom_index: np.ndarray
+    params: np.ndarray
+    function_slices: tuple
 
 
 class ConstraintEnergyTerm(EnergyTerm):
-    """Sum-of-coordinate-restraints energy term.
-
-    Parameters
-    ----------
-    param_db
-        Ignored (retained for :class:`EnergyTerm` compatibility). The
-        constraint set is user-supplied; there are no tabulated
-        parameters to look up.
-    """
+    """Score the constraints attached to a pose stack."""
 
     def __init__(self, param_db: Any = None):
         super().__init__(param_db=param_db)
 
-    # ---- metadata ------------------------------------------------- #
-
     def score_types_provided(self) -> list[ScoreType]:
         return [ScoreType.constraint]
 
-    # ---- setup ---------------------------------------------------- #
+    # ---- functional forms: (coords [n, 4, 3], params [n, n_params]) -> [n]
 
-    def setup_for_pose_stack(
-        self,
-        pose_stack: Any,
-        pbt: Any = None,
-        constraint_set: Optional[ConstraintSet] = None,
-    ) -> ConstraintSet:
-        """Return the user-supplied :class:`ConstraintSet` verbatim.
+    @staticmethod
+    def harmonic(atoms, params):
+        """Distance between two atoms. params: mean, standard deviation."""
+        dist = _safe_norm(atoms[:, 0] - atoms[:, 1])
+        return ((dist - params[:, 0]) / params[:, 1]) ** 2
 
-        Upstream tmol lets the constraint set live on the pose stack
-        itself. In this port we accept it as an explicit kwarg and pass
-        it through, or fall back to ``pose_stack.constraint_set`` /
-        ``ConstraintSet.empty()``. The returned object is the term's
-        per-pose-stack state and is threaded back into ``__call__``.
+    @staticmethod
+    def harmonic_coordinate(atoms, params):
+        """Distance of one atom from a fixed point.
+
+        params: target distance, target x, y, z, standard deviation.
         """
-        del pbt
-        if constraint_set is not None:
-            return constraint_set
-        cs = getattr(pose_stack, "constraint_set", None)
-        if isinstance(cs, ConstraintSet):
-            return cs
-        return ConstraintSet.empty()
+        dist = _safe_norm(atoms[:, 0] - params[:, 1:4])
+        return ((dist - params[:, 0]) / params[:, 4]) ** 2
 
-    # ---- evaluation (jit-friendly hot path) ----------------------- #
+    @staticmethod
+    def bounded(atoms, params):
+        """Flat between two bounds, harmonic outside, linear far above.
+
+        params: lower bound, upper bound, standard deviation, rswitch.
+        """
+        lb, ub, sd, rswitch = (params[:, i] for i in range(4))
+        dist = _safe_norm(atoms[:, 0] - atoms[:, 1])
+        ub2 = ub + 0.5 * sd
+        below = ((lb - dist) / sd) ** 2
+        above = ((dist - ub) / sd) ** 2
+        linear = 2 * rswitch * ((dist - ub) / sd) - rswitch**2
+        ret = jnp.where(dist > ub2, linear, 0.0)
+        ret = jnp.where((ub < dist) & (dist <= ub2), above, ret)
+        return jnp.where(dist < lb, below, ret)
+
+    @staticmethod
+    def circularharmonic(atoms, params):
+        """Harmonic in a torsion angle, periodic in 2 pi.
+
+        params: mean (radians), standard deviation, constant offset.
+        """
+        x0, sd, offset = (params[:, i] for i in range(3))
+        angle = dihedral_angle(atoms[:, 0], atoms[:, 1], atoms[:, 2], atoms[:, 3])
+        delta = (angle - x0) / (2 * math.pi)
+        # round half away from zero
+        turns = jnp.trunc(delta + jnp.sign(delta) * 0.5)
+        z = (delta - turns) * (2 * math.pi) / sd
+        return z * z + offset
+
+    # ---- setup and evaluation
+
+    def setup_for_pose_stack(self, pose_stack: Any, pbt: Any = None) -> ConstraintState:
+        del pbt
+        cs = getattr(pose_stack, "constraint_set", None)
+        if cs is None or cs.n_constraints == 0:
+            return ConstraintState(
+                pose=np.zeros((0,), np.int32),
+                atom_index=np.zeros((0, 4), np.int32),
+                params=np.zeros((0, 1), np.float32),
+                function_slices=(),
+            )
+        order = np.argsort(cs.constraint_function_inds, kind="stable")
+        fn_inds = cs.constraint_function_inds[order]
+        atoms = cs.constraint_atoms[order]
+        real = atoms[:, :, 0] >= 0
+        offset = np.asarray(pose_stack.block_coord_offset)[
+            np.maximum(atoms[:, :, 0], 0), np.maximum(atoms[:, :, 1], 0)
+        ]
+        bounds = np.searchsorted(fn_inds, np.arange(len(cs.constraint_functions) + 1))
+        return ConstraintState(
+            pose=atoms[:, 0, 0].astype(np.int32),
+            atom_index=np.where(real, offset + atoms[:, :, 2], 0).astype(np.int32),
+            params=cs.constraint_params[order],
+            function_slices=tuple(
+                (fn, int(bounds[i]), int(bounds[i + 1]))
+                for i, fn in enumerate(cs.constraint_functions)
+                if bounds[i + 1] > bounds[i]
+            ),
+        )
 
     def __call__(
         self,
         pose_stack: Any,
-        term_state: ConstraintSet,
+        term_state: ConstraintState,
         coords_override: Optional[jax.Array] = None,
     ) -> dict[ScoreType, jax.Array]:
-        """Compute the per-pose total of 0.5 k max(0, d - tol)^2 terms.
-
-        Parameters
-        ----------
-        pose_stack
-            Supplies ``coords`` and ``n_poses`` (plus any metadata we
-            might look at in the future).
-        term_state
-            The :class:`ConstraintSet` returned by
-            :meth:`setup_for_pose_stack`.
-        coords_override
-            Optional replacement for ``pose_stack.coords``. This is how
-            the minimizer gets gradients w.r.t. atomic coordinates.
-
-        Returns
-        -------
-        dict
-            ``{ScoreType.constraint: jnp.float32[n_poses]}`` -- per-pose
-            sum of all constraint penalties touching that pose.
-        """
         coords = pose_stack.coords if coords_override is None else coords_override
-        # ``coords`` is [n_poses, max_n_atoms_per_pose, 3].
         n_poses = coords.shape[0]
-
-        atom_indices = term_state.atom_indices.astype(jnp.int32)
-        target = term_state.target_coords.astype(coords.dtype)
-        k = term_state.k.astype(coords.dtype)
-        tol = term_state.tol.astype(coords.dtype)
-
-        # Fast-path the empty case: return a zero vector without trying
-        # to gather from a zero-length index array (which jax handles
-        # correctly, but this keeps the trace tidy).
-        if atom_indices.shape[0] == 0:
-            return {
-                ScoreType.constraint: jnp.zeros((n_poses,), dtype=coords.dtype)
-            }
-
-        pose_ind = atom_indices[:, 0]
-        atom_ind = atom_indices[:, 1]
-
-        # Gather the atom coordinate for each constraint.
-        # ``coords[pose_ind, atom_ind]`` is [n_constraints, 3].
-        atom_xyz = coords[pose_ind, atom_ind]
-
-        # Euclidean distance to target.
-        diff = atom_xyz - target  # [n_constraints, 3]
-        dist = jnp.sqrt(jnp.sum(diff * diff, axis=-1) + 1e-20)
-
-        # Flat-bottom harmonic: zero below tol, 0.5 k (d - tol)^2 above.
-        excess = jnp.maximum(dist - tol, 0.0)
-        penalty = 0.5 * k * excess * excess  # [n_constraints]
-
-        # Scatter-sum into the per-pose total. ``segment_sum`` is the
-        # standard JAX primitive for this and is differentiable w.r.t.
-        # its ``data`` argument.
-        per_pose = jax.ops.segment_sum(
-            penalty, pose_ind, num_segments=n_poses
-        ).astype(coords.dtype)
-
-        return {ScoreType.constraint: per_pose}
+        if not term_state.function_slices:
+            return {ScoreType.constraint: jnp.zeros((n_poses,), dtype=jnp.float32)}
+        pose = jnp.asarray(term_state.pose)
+        atoms = coords[pose[:, None], jnp.asarray(term_state.atom_index)]  # [n, 4, 3]
+        params = jnp.asarray(term_state.params, dtype=coords.dtype)
+        scores = jnp.concatenate(
+            [
+                fn(atoms[start:stop], params[start:stop])
+                for fn, start, stop in term_state.function_slices
+            ]
+        )
+        per_pose = jax.ops.segment_sum(scores, pose, num_segments=n_poses)
+        return {ScoreType.constraint: per_pose.astype(jnp.float32)}
 
 
-__all__ = ["ConstraintSet", "ConstraintEnergyTerm"]
+__all__ = ["ConstraintEnergyTerm", "ConstraintState"]

@@ -1,170 +1,205 @@
-"""Speed benchmark: jtmol's fast nonbonded engine vs upstream tmol, full-22
-beta2016 score, forward and value+grad, across three batched-scoring regimes.
+"""Time jtmol against upstream tmol on the full beta2016 score.
 
-Regimes
--------
-S1  one structure, one conformation (K=1)            single-pose latency
-S2  one topology, K conformations (K=128)            same-topology ensemble
-    (e.g. an MD / relax trajectory; one shared neighbor list)
-S3  K distinct structures (K=128)                     heterogeneous batch
-    (e.g. scoring many designs; a ragged neighbor list)
+tmol 1.0 pins biotite 2.0.0 and jtmol is tested on biotite 1.x, so each
+backend runs in its own environment and writes a JSON file. A third call prints the ratios:
 
-jtmol uses ``jtmol.nonbonded.fast`` (parity-exact vs the dense substrate; see
-``jtmol/tests/test_nonbonded_fast.py``). Timing is warm, CUDA-synchronized,
-ABBA-interleaved per rep (cancels drift), setup excluded. Value+grad is the
-gradient of the summed energy w.r.t. coordinates -- what an optimizer needs.
+    python benchmarks/bench_fast_vs_tmol.py --backend jtmol --out jtmol.json
+    python benchmarks/bench_fast_vs_tmol.py --backend tmol  --out tmol.json
+    python benchmarks/bench_fast_vs_tmol.py --compare jtmol.json tmol.json
 
-Requires a CUDA GPU with jax[cuda12] and the tmol wheel installed. S1/S2 use the
-bundled 1UBQ; S3 needs a directory of distinct PDBs (``--pdb-dir``), e.g. the 128
-structures listed in ``benchmarks/upstream_exact_panel_v2.json``.
+On a GPU host, add ``--device cuda`` to the tmol run. JAX picks its own device.
 
-    python benchmarks/bench_fast_vs_tmol.py --pdb-dir /path/to/pdbs
+Three regimes are timed, forward and value+grad (the gradient of the summed
+energy with respect to coordinates, which is what a minimizer consumes):
+
+S1  one structure, one conformation          single-pose latency
+S2  one topology, K perturbed conformations  ensemble or trajectory
+S3  several distinct structures in one batch scoring many designs
+
+jtmol scores through ``jtmol.fast_scorer`` (S1, S2) and ``jtmol.batch_scorer``
+(S3), with the coordinates and the results on the device. tmol
+scores through ``render_whole_pose_scoring_module``, eagerly and on a CUDA device
+also by replaying its captured graph, and the faster of the two is reported.
+Timings are warm medians
+with setup and compilation excluded. tmol places hydrogens when it loads a structure
+and ``pose_stack_from_pdb`` keeps the file's, so the regimes compare equal
+workloads, not equal numbers.
+
+S1 and S2 use the bundled 1UBQ. S3 uses the bundled test structures unless
+``--pdb-dir`` points at a directory of PDB files.
 """
+
 from __future__ import annotations
 
 import argparse
 import json
-import os
 import statistics
 import time
 from pathlib import Path
 
 import numpy as np
 
-NB9 = ("fa_ljatr", "fa_ljrep", "fa_lk", "fa_elec", "lk_ball_iso", "lk_ball",
-       "lk_bridge", "lk_bridge_uncpl", "hbond")
-WEIGHTS = {
-    "fa_ljatr": 1.0, "fa_ljrep": 0.55, "fa_lk": 1.0, "fa_elec": 1.0, "hbond": 1.0,
-    "cart_lengths": 0.5, "cart_angles": 0.5, "cart_torsions": 0.5, "cart_impropers": 0.5,
-    "cart_hxltorsions": 0.5, "disulfide": 1.25, "omega": 0.48, "rama": 0.50,
-    "dunbrack_rot": 0.76, "dunbrack_rotdev": 0.69, "dunbrack_semirot": 0.78,
-    "lk_ball_iso": -0.38, "lk_ball": 0.92, "lk_bridge": -0.33, "lk_bridge_uncpl": -0.33,
-    "ref": 1.0, "gen_torsions": 1.0,
-}
-NP13 = tuple(n for n in WEIGHTS if n not in NB9)
+REPO = Path(__file__).resolve().parent.parent
+DATA = REPO / "jtmol" / "tests" / "data"
+BUNDLED = ("1ubq.pdb", "1qys.pdb", "2OOB.pdb", "1CGI.pdb")
+
+PERTURB = 0.1  # Å, standard deviation of the S2 coordinate noise
 
 
-def _abba(jt_fn, tm_fn, k, reps, jax, torch):
-    """Interleaved warm timing; returns (jtmol median ms/pose, tmol median ms/pose)."""
-    for _ in range(8):
-        jax.block_until_ready(jt_fn()); tm_fn(); torch.cuda.synchronize()
-    tj, tt = [], []
+def _time(fn, reps, warmup=5):
+    """Median wall time of ``fn`` in milliseconds after ``warmup`` calls."""
+    for _ in range(warmup):
+        fn()
+    samples = []
     for _ in range(reps):
-        t0 = time.perf_counter(); jax.block_until_ready(jt_fn()); tj.append((time.perf_counter() - t0) * 1000 / k)
-        t0 = time.perf_counter(); tm_fn(); torch.cuda.synchronize(); tt.append((time.perf_counter() - t0) * 1000 / k)
-    return float(statistics.median(tj)), float(statistics.median(tt))
+        t0 = time.perf_counter()
+        fn()
+        samples.append((time.perf_counter() - t0) * 1000)
+    return statistics.median(samples)
+
+
+def _jtmol_rows(pdbs, k, reps):
+    import jax
+    import jtmol
+
+    sfxn = jtmol.beta2016_score_function()
+    ready = jax.block_until_ready
+    rng = np.random.default_rng(0)
+
+    def timed(energy, value_and_grad, n_poses):
+        return {
+            "n_poses": n_poses,
+            "forward_ms": _time(lambda: ready(energy()), reps),
+            "value_grad_ms": _time(lambda: ready(value_and_grad()), reps),
+        }
+
+    rows = {}
+    ps = jtmol.pose_stack_from_pdb(str(DATA / "1ubq.pdb"))
+    base = np.asarray(ps.coords)
+    for tag, n in (("S1", 1), ("S2", k)):
+        noise = 0 if n == 1 else rng.normal(scale=PERTURB, size=(n,) + base.shape[1:])
+        coords = (base + noise).astype(base.dtype)
+        scorer = jtmol.fast_scorer(ps, coords, sfxn)
+        on_device = jax.device_put(coords)
+        rows[tag] = timed(lambda: scorer(on_device), lambda: scorer.value_and_grad(on_device), n)
+
+    batch = jtmol.batch_scorer([jtmol.pose_stack_from_pdb(p) for p in pdbs], sfxn)
+    rows["S3"] = timed(lambda: batch.run(False), lambda: batch.run(True), len(pdbs))
+    return rows, {
+        "jtmol": jtmol.__version__,
+        "jax": jax.__version__,
+        "device": str(jax.devices()[0]),
+    }
+
+
+def _tmol_rows(pdbs, k, reps, device_name):
+    import torch
+    import tmol
+
+    dev = torch.device(device_name)
+    sfxn = tmol.beta2016_score_function(dev)
+    rng = np.random.default_rng(0)
+
+    def sync():
+        if dev.type == "cuda":
+            torch.cuda.synchronize(dev)
+
+    def timed(stack, coords):
+        """Warm medians of the faster of tmol's two modes: eager and, on a
+        CUDA device, the replay of its captured graph. Both are kept in
+        ``paths``."""
+        leaf = coords.detach().clone().requires_grad_(True)
+        paths = {}
+        for path in ("eager", "cuda_graph") if dev.type == "cuda" else ("eager",):
+            scorer = sfxn.render_whole_pose_scoring_module(stack, cuda_graph=path == "cuda_graph")
+
+            def fwd():
+                with torch.no_grad():
+                    scorer(coords)
+                sync()
+
+            def vg():
+                torch.autograd.grad(scorer(leaf).sum(), leaf)
+                sync()
+
+            paths[path] = {"forward_ms": _time(fwd, reps), "value_grad_ms": _time(vg, reps)}
+        return {
+            "n_poses": int(coords.shape[0]),
+            "forward_ms": min(row["forward_ms"] for row in paths.values()),
+            "value_grad_ms": min(row["value_grad_ms"] for row in paths.values()),
+            "paths": paths,
+        }
+
+    rows = {}
+    ubq = str(DATA / "1ubq.pdb")
+    for tag, n in (("S1", 1), ("S2", k)):
+        stack = tmol.PoseStackBuilder.from_poses(
+            [tmol.pose_stack_from_file(ubq, dev) for _ in range(n)], dev
+        )
+        coords = stack.coords.detach().clone()
+        if n > 1:
+            noise = rng.normal(scale=PERTURB, size=tuple(coords.shape)).astype(np.float32)
+            coords = coords + torch.as_tensor(noise, device=dev)
+        rows[tag] = timed(stack, coords)
+
+    stack = tmol.PoseStackBuilder.from_poses([tmol.pose_stack_from_file(p, dev) for p in pdbs], dev)
+    rows["S3"] = timed(stack, stack.coords.detach().clone())
+    return rows, {"tmol": tmol.__version__, "torch": torch.__version__, "device": str(dev)}
+
+
+def _compare(jtmol_json, tmol_json):
+    j = json.loads(Path(jtmol_json).read_text())
+    t = json.loads(Path(tmol_json).read_text())
+    print(f"jtmol: {j['env']}\ntmol:  {t['env']}\n")
+    print("ms per call (jtmol / tmol); ratio above 1 means jtmol is faster")
+    print(f"{'regime':<8}{'poses':>6}{'forward':>22}{'ratio':>8}{'value+grad':>22}{'ratio':>8}")
+    for tag in ("S1", "S2", "S3"):
+        a, b = j["rows"][tag], t["rows"][tag]
+        cells = []
+        for key in ("forward_ms", "value_grad_ms"):
+            cells.append(f"{a[key]:>10.2f} /{b[key]:>9.2f}{b[key] / a[key]:>7.2f}x")
+        print(f"{tag:<8}{a['n_poses']:>6}{cells[0]}{cells[1]}")
 
 
 def main() -> None:
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--pdb-dir", type=str, default=None, help="directory of distinct PDBs for S3")
-    ap.add_argument("--k", type=int, default=128)
-    ap.add_argument("--reps", type=int, default=40)
-    ap.add_argument("--n-s3", type=int, default=32, help="how many distinct structures for S3")
+    ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    ap.add_argument("--backend", choices=("jtmol", "tmol"))
+    ap.add_argument("--out", help="JSON file to write")
+    ap.add_argument("--compare", nargs=2, metavar=("JTMOL_JSON", "TMOL_JSON"))
+    ap.add_argument("--device", default="cpu", help="torch device for tmol; JAX picks its own")
+    ap.add_argument("--pdb-dir", help="directory of distinct PDBs for S3")
+    ap.add_argument("--n-s3", type=int, default=64, help="cap on S3 structures")
+    ap.add_argument("--k", type=int, default=128, help="conformations in S2")
+    ap.add_argument("--reps", type=int, default=20)
     args = ap.parse_args()
 
-    os.environ.setdefault("XLA_PYTHON_CLIENT_MEM_FRACTION", "0.9")
-    import jax; jax.config.update("jax_enable_x64", False)
-    import jax.numpy as jnp
-    import torch
-    import jtmol
-    from jtmol.database import ParameterDatabase
-    from jtmol.score.score_types import ScoreType as JST
-    from jtmol.score.score_function import ScoreFunction
-    from jtmol.score.batched import batched_energy
-    from jtmol.nonbonded.multipose import setup_s2, setup_s3
-    from jtmol.nonbonded.fast import build_fast_nonbonded, build_fast_nonbonded_ragged
-    from tmol.io import pose_stack_from_pdb as tload
-    from tmol.pose.pose_stack_builder import PoseStackBuilder as TPSB
-    from tmol.score import beta2016_score_function
+    if args.compare:
+        _compare(*args.compare)
+        return
+    if not (args.backend and args.out):
+        ap.error("pass --backend and --out, or --compare")
 
-    dev = torch.device("cuda"); db = ParameterDatabase.get_default()
-    data = Path(jtmol.__file__).parent / "tests" / "data"
-    UBQ = str(data / "1ubq.pdb")
-    rng = np.random.default_rng(0)
-    rows = []
-
-    def tmol_full(pdb_list, coords_override=None):
-        tps = TPSB.from_poses([tload(p, dev) for p in pdb_list], dev)
-        sc = beta2016_score_function(dev).render_whole_pose_scoring_module(tps)
-        coords = tps.coords if coords_override is None else coords_override
-        cg = coords.detach().clone().requires_grad_(True)
-        return (lambda: sc(coords).sum().detach(),
-                lambda: torch.autograd.grad(sc(cg).sum(), cg))
-
-    # ---- S1 / S2: one topology, K in {1, args.k} ----
-    ps = jtmol.pose_stack_from_pdb(UBQ)
-    base = np.asarray(ps.coords, dtype=np.float32)[0]
-    npair = ScoreFunction(db)
-    for n in NP13:
-        npair.set_weight(getattr(JST, n), WEIGHTS[n])
-    npstate = npair.setup_for_pose_stack(ps)
-
-    for tag, K in (("S1 (K=1)", 1), (f"S2 (K={args.k} same-topology)", args.k)):
-        cPN3 = np.stack([base + (0 if K == 1 else rng.normal(scale=0.1, size=base.shape).astype(np.float32)) for _ in range(K)])
-        coords = jnp.asarray(cPN3)
-        fast = build_fast_nonbonded(setup_s2(ps, cPN3, db))
-        np_fn = batched_energy(npair, ps, state=npstate, chunk_size=min(16, K))
-        def full(c, fast=fast, np_fn=np_fn):
-            d = fast(c); nb = sum(jnp.sum(d[getattr(JST, n)]) * WEIGHTS[n] for n in NB9)
-            return nb + jnp.sum(np_fn(c[:, None, :, :]))
-        jt_v = jax.jit(jax.value_and_grad(full)); jt_f = jax.jit(full)
-        jax.block_until_ready(jt_v(coords))
-        tps = TPSB.from_poses([tload(UBQ, dev) for _ in range(K)], dev)
-        sc = beta2016_score_function(dev).render_whole_pose_scoring_module(tps)
-        cg = tps.coords.detach().clone().requires_grad_(True)
-        fjt, ftm = _abba(lambda: jt_f(coords), lambda: sc(tps.coords).sum().detach(), K, args.reps, jax, torch)
-        vjt, vtm = _abba(lambda: jt_v(coords), lambda: torch.autograd.grad(sc(cg).sum(), cg), K, args.reps, jax, torch)
-        rows.append((tag, ftm / fjt, vtm / vjt))
-
-    # ---- S3: distinct topologies (fused full-22 on a shared coord variable) ----
     if args.pdb_dir:
-        pdbs = sorted(str(p) for p in Path(args.pdb_dir).glob("*.pdb"))
-        jt_ps, tm_ps = [], []
-        for p in pdbs:
-            if len(jt_ps) >= args.n_s3:
-                break
-            try:
-                j = jtmol.pose_stack_from_pdb(p); t = tload(p, dev)
-            except Exception:
-                continue
-            jt_ps.append(j); tm_ps.append(t)
-        K = len(jt_ps)
-        b3 = setup_s3(jt_ps, db)
-        fast3 = build_fast_nonbonded_ragged(b3)
-        Ns = [int(np.asarray(x.coords).shape[1]) for x in jt_ps]; maxA = max(Ns)
-        padded = np.zeros((K, maxA, 3), np.float32); flat_map = np.zeros(int(b3.SumN), np.int32)
-        for i in range(K):
-            off = int(b3.offsets[i]); n = Ns[i]
-            padded[i, :n] = np.asarray(jt_ps[i].coords[0], dtype=np.float32)
-            flat_map[off:off + n] = i * maxA + np.arange(n, dtype=np.int32)
-        # non-pairwise on the padded native stack; nonbonded on ragged flat coords
-        # gathered from the same padded variable -> one gradient flows to both.
-        from benchmarks.exact_upstream_matrix import _build_jtmol_native_stack
-        native = _build_jtmol_native_stack(jt_ps, padded, jnp=jnp)
-        npair3 = ScoreFunction(db)
-        for n in NP13:
-            npair3.set_weight(getattr(JST, n), WEIGHTS[n])
-        st3 = npair3.setup_for_pose_stack(native)
-        fm = jnp.asarray(flat_map); pc = jnp.asarray(padded)
-        def full3(padded_c):
-            flat_c = padded_c.reshape(K * maxA, 3)[fm]
-            d = fast3(flat_c); nb = sum(jnp.sum(d[getattr(JST, n)]) * WEIGHTS[n] for n in NB9)
-            return nb + jnp.sum(npair3(native, state=st3, coords_override=padded_c).astype(jnp.float32))
-        jt_v3 = jax.jit(jax.value_and_grad(full3)); jax.block_until_ready(jt_v3(pc))
-        tps3 = TPSB.from_poses(tm_ps, dev)
-        sc3 = beta2016_score_function(dev).render_whole_pose_scoring_module(tps3)
-        cg3 = tps3.coords.detach().clone().requires_grad_(True)
-        vjt, vtm = _abba(lambda: jt_v3(pc), lambda: torch.autograd.grad(sc3(cg3).sum(), cg3), K, args.reps, jax, torch)
-        rows.append((f"S3 (K={K} distinct)", float("nan"), vtm / vjt))
+        pdbs = sorted(str(p) for p in Path(args.pdb_dir).glob("*.pdb"))[: args.n_s3]
     else:
-        print("(skipping S3 -- pass --pdb-dir with distinct PDBs to run it)")
-
-    print("\nfull-22 beta2016, jtmol fast engine vs tmol (ratio > 1 = jtmol faster):")
-    print(f"  {'regime':<28} {'forward':>10} {'value+grad':>12}")
-    for tag, fwd, vg in rows:
-        fs = "  n/a" if fwd != fwd else f"{fwd:.2f}x"
-        print(f"  {tag:<28} {fs:>10} {vg:>11.2f}x")
+        pdbs = [str(DATA / name) for name in BUNDLED]
+    if args.backend == "jtmol":
+        rows, env = _jtmol_rows(pdbs, args.k, args.reps)
+    else:
+        rows, env = _tmol_rows(pdbs, args.k, args.reps, args.device)
+    Path(args.out).write_text(
+        json.dumps(
+            {
+                "env": env,
+                "k": args.k,
+                "reps": args.reps,
+                "s3": [Path(p).name for p in pdbs],
+                "rows": rows,
+            },
+            indent=2,
+        )
+    )
+    print(json.dumps(rows, indent=2))
 
 
 if __name__ == "__main__":

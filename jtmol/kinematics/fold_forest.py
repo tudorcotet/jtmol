@@ -1,45 +1,19 @@
-"""Fold-forest data structure and construction, ported to pure JAX.
+"""Fold forests and the atom-level kinematic forests built from them.
 
-Upstream reference: ``tmol/kinematics/fold_forest.py`` and
-``tmol/kinematics/check_fold_forest.py``. Both files are merged here into a
-single module, since the JAX port drops the numba-JIT-ed validation helpers
-in favour of pure numpy loops (fold-forest construction is a one-shot setup
-step, not a per-minimization-step hot path).
+Port of ``tmol/kinematics/_fold_forest.py`` and of the parts of
+``tmol/kinematics/_scan_ordering.py`` and ``compiled/compiled.impl.hh`` that
+turn a fold forest into a :class:`KinForest`.
 
-Overview
---------
-A :class:`FoldForest` describes, for every pose in a :class:`PoseStack`, a
-rooted spanning tree over the pose's blocks. The tree encodes which blocks
-are connected by polymeric bonds (modeled as variable-length "polymer
-edges"), which blocks are attached to a parent block by a rigid-body
-"jump", and which block of each tree connects back to the global reference
-frame through a "root jump".
+A :class:`FoldForest` describes, for every pose of a :class:`PoseStack`, a
+rooted spanning tree over the pose's blocks. :meth:`FoldForest.kinematic_data`
+refines it to a tree over atoms: inside a block the tree follows the
+block type's bonds outward from the atom the block is entered at, and blocks
+are joined atom to atom along the fold-forest edges.
 
-The forest is pose-stack-batched and padded to a common ``max_n_edges``
-along axis 1. All array fields are ``jax.Array``; numpy is used internally
-during construction.
-
-Simplifications vs upstream
---------------------------
-* Only ``polymer``, ``jump``, and ``root_jump`` edges are emitted by the
-  constructors. ``chemical`` edges are defined for API parity but are never
-  produced by :meth:`FoldForest.from_pose_stack`.
-* Validation is performed by a plain-numpy :meth:`FoldForest.validate`
-  method that raises ``ValueError`` on broken forests. It does not attempt
-  to reproduce the per-error string accumulation of upstream verbatim — a
-  single multi-line message is raised describing every issue found.
-* :meth:`FoldForest.build_kinforest` produces a *simplified* atom-level
-  :class:`KinForest`. It walks each polymer edge in block order, emits
-  each residue's atoms in icoor-tree order (parents come from
-  ``RefinedResidueType.icoors_ancestors``), connects successive residues
-  via a peptide bond ``N <- C_prev`` (first atom of block ``i+1`` becomes
-  a child of the last backbone atom of block ``i`` when both define
-  ``up``/``down`` connections), and plants each chain at the global frame
-  with a single root-jump node. Jumps between blocks are emitted as a
-  single jump node to the first atom of the downstream block. This is a
-  *coarse* scaffold suitable for sanity-checking downstream code; a
-  faithful port of the scan-ordering builder lives in
-  ``jtmol.kinematics.scan_ordering`` (not ported here).
+The atom tree, node types, reference frames and the degrees of freedom held
+fixed next to a jump match tmol 1.0.0. The node order does not: nodes are
+numbered breadth first so that every parent precedes its children, which the
+forward-kinematics scan relies on.
 """
 
 from __future__ import annotations
@@ -50,231 +24,250 @@ from typing import Any, List, Optional, Tuple
 import attrs
 import jax.numpy as jnp
 import numpy as np
+from scipy import sparse
+from scipy.sparse import csgraph
 
-from jtmol.types import Array, as_jnp, as_np, pytree_dataclass
-
-
-# ---------------------------------------------------------------------------
-# Edge-type enumeration
-# ---------------------------------------------------------------------------
+from jtmol.types import Array, as_jnp, pytree_dataclass
 
 
 class EdgeType(enum.IntEnum):
-    """Kinds of edges that can appear in a :class:`FoldForest`.
-
-    Values are fixed by the pose-stack protocol:
-
-    * ``polymer`` (0): a contiguous run of polymer-bonded blocks.
-    * ``jump`` (1): a rigid-body jump between two blocks within a pose.
-    * ``chemical`` (2): a chemical-bond edge (e.g. disulfide). Reserved;
-      not emitted by the default constructors in this port.
-    * ``root_jump`` (3): the edge rooting a tree at the global frame.
-
-    Note: this differs from the upstream ``tmol.kinematics.fold_forest``
-    enum, which defines ``root_jump`` as ``2`` and omits ``chemical``.
-    The extension here matches the planned successor schema.
-    """
+    """Kinds of directed connections in a fold forest."""
 
     polymer = 0
     jump = 1
-    chemical = 2
-    root_jump = 3
-
-
-# ---------------------------------------------------------------------------
-# Helpers — pure numpy
-# ---------------------------------------------------------------------------
+    root_jump = 2
+    chemical = 3
 
 
 def _pbt_up_down_conn_arrays(pbt: Any) -> Tuple[np.ndarray, np.ndarray]:
-    """Extract per-block-type up/down connection indices from a
-    ``PackedBlockTypes``.
-
-    Upstream stores ``up_conn_inds`` / ``down_conn_inds`` directly on
-    ``PackedBlockTypes``; the JAX port does not, so we derive them from
-    the ``active_block_types`` tuple. Missing attributes default to ``-1``.
-    """
-    up_list: List[int] = []
-    down_list: List[int] = []
-    for rt in pbt.active_block_types:
-        up_list.append(int(getattr(rt, "up_connection_ind", -1)))
-        down_list.append(int(getattr(rt, "down_connection_ind", -1)))
-    up = np.asarray(up_list, dtype=np.int64)
-    down = np.asarray(down_list, dtype=np.int64)
-    return up, down
-
-
-def _pose_chain_id(
-    bti_p: np.ndarray,
-    irc_p: np.ndarray,
-    up_c: np.ndarray,
-    down_c: np.ndarray,
-) -> np.ndarray:
-    """Derive a per-residue ``chain_id`` array from polymer connectivity.
-
-    The JAX port's :class:`PoseStack` does not carry a ``chain_id`` field
-    (unlike upstream), so we synthesize one: every polymer bond joins
-    residues into the same chain, and chain breaks start a new chain.
-
-    Two residues share a chain id iff they are connected by a chain of
-    valid polymer bonds (up/down with matching connection slots).
-    """
-    n_res = len(bti_p)
-    chain_id = np.full(n_res, -1, dtype=np.int64)
-    real_mask = bti_p >= 0
-
-    # Build a union-find over polymer-successor edges.
-    parent = np.arange(n_res, dtype=np.int64)
-
-    def find(x: int) -> int:
-        while parent[x] != x:
-            parent[x] = parent[parent[x]]
-            x = int(parent[x])
-        return x
-
-    def union(a: int, b: int) -> None:
-        ra, rb = find(a), find(b)
-        if ra != rb:
-            parent[ra] = rb
-
-    rows = np.arange(n_res)
-    bt_safe = np.where(real_mask, bti_p, 0)
-    uc_r = up_c[bt_safe]
-    uc_safe = np.maximum(uc_r, 0)
-    succ_raw = irc_p[rows, uc_safe, 0]
-    succ_cs = irc_p[rows, uc_safe, 1]
-    s_safe = np.maximum(succ_raw, 0)
-    dc_s = down_c[np.maximum(bti_p[s_safe], 0)]
-    valid = (
-        real_mask
-        & (uc_r >= 0)
-        & (succ_raw >= 0)
-        & real_mask[s_safe]
-        & (succ_cs == dc_s)
-    )
-    for r in np.where(valid)[0]:
-        union(int(r), int(succ_raw[r]))
-
-    # Assign chain ids by first-seen root, in residue-index order.
-    next_cid = 0
-    root_to_cid: dict = {}
-    for r in range(n_res):
-        if not real_mask[r]:
-            continue
-        root = find(int(r))
-        if root not in root_to_cid:
-            root_to_cid[root] = next_cid
-            next_cid += 1
-        chain_id[r] = root_to_cid[root]
-    return chain_id
+    """Per-block-type up and down connection indices, -1 where absent."""
+    up = [int(getattr(rt, "up_connection_ind", -1)) for rt in pbt.active_block_types]
+    down = [int(getattr(rt, "down_connection_ind", -1)) for rt in pbt.active_block_types]
+    return np.asarray(up, dtype=np.int64), np.asarray(down, dtype=np.int64)
 
 
 def _build_pose_fold_forest(
-    bti_p: np.ndarray,
-    irc_p: np.ndarray,
-    up_c: np.ndarray,
-    down_c: np.ndarray,
-    chain_id_p: np.ndarray,
+    bti_p, irc_p, up_c, down_c, kinematic_c, n_conn, chain_id_p
 ) -> List[List[int]]:
-    """Build fold-forest edges for a single pose from polymer connectivity.
+    """Fold-forest edges of one pose from its chemical connectivity.
 
-    Direct numpy port of the upstream ``_build_pose_fold_forest`` helper,
-    with the edge-type codes from this module's :class:`EdgeType`. Returns
-    a list of ``[type, start, end, jump_idx]`` integer lists (no array
-    padding — padding happens in the caller).
+    Backbone (up/down) connections give a disjoint union of linear chains and
+    cycles. A cyclic polymer is broken at the bond entering its lowest-index
+    residue. Every other kinematic connection joins two chains and becomes a
+    chemical edge; non-kinematic ones (a disulfide) are left out.
 
-    The resulting graph is a disjoint union of simple paths (linear
-    chains) and simple cycles (C→N cyclisation). Non-polymer connections
-    (disulfides, etc.) are ignored; cyclic polymers are broken at the bond
-    entering the lowest-index residue to keep the forest a valid tree.
+    Returns ``[type, start, end, index]`` rows.
     """
     n_res = len(bti_p)
     rows = np.arange(n_res)
-
     real_mask = bti_p >= 0
-    real_res = np.where(real_mask)[0]
-
-    if len(real_res) == 0:
+    if not real_mask.any():
         return []
 
+    # r's up connection points at s, and it is a polymer bond only if it
+    # lands on s's down connection.
     bt_safe = np.where(real_mask, bti_p, 0)
-
     uc_r = up_c[bt_safe]
     uc_safe = np.maximum(uc_r, 0)
-
     succ_raw = irc_p[rows, uc_safe, 0]
     succ_cs = irc_p[rows, uc_safe, 1]
-
     s_safe = np.maximum(succ_raw, 0)
     dc_s = down_c[np.maximum(bti_p[s_safe], 0)]
-
-    valid = (
-        real_mask
-        & (uc_r >= 0)
-        & (succ_raw >= 0)
-        & real_mask[s_safe]
-        & (succ_cs == dc_s)
-    )
-
-    poly_succ_arr = np.full(n_res, -1, dtype=np.int64)
-    poly_pred_arr = np.full(n_res, -1, dtype=np.int64)
-
+    valid = real_mask & (uc_r >= 0) & (succ_raw >= 0) & real_mask[s_safe] & (succ_cs == dc_s)
+    poly_succ = np.full(n_res, -1, dtype=np.int64)
+    poly_pred = np.full(n_res, -1, dtype=np.int64)
     valid_r = np.where(valid)[0]
     valid_s = succ_raw[valid]
-    poly_succ_arr[valid_r] = valid_s
-    poly_pred_arr[valid_s] = valid_r
+    poly_succ[valid_r] = valid_s
+    poly_pred[valid_s] = valid_r
 
-    # Walk linear chains from each N-terminus (real residue, no pred).
-    chains: List[Tuple[int, int]] = []
+    # linear chains, walked from each residue without a predecessor
+    chains = []
     visited = np.zeros(n_res, dtype=bool)
-    for r in np.where(real_mask & (poly_pred_arr < 0))[0]:
-        r = int(r)
-        cur = r
-        while poly_succ_arr[cur] >= 0:
+    for r in np.where(real_mask & (poly_pred < 0))[0]:
+        cur = r = int(r)
+        while poly_succ[cur] >= 0:
             visited[cur] = True
-            cur = int(poly_succ_arr[cur])
+            cur = int(poly_succ[cur])
         visited[cur] = True
         chains.append((r, cur))
 
-    # Break cycles (C→N cyclisation) at the lowest-index residue.
-    cyclized_res = np.where(real_mask & ~visited)[0]
-    for r in cyclized_res:
+    # every residue still unvisited lies on a cycle
+    for r in np.where(real_mask & ~visited)[0]:
         r = int(r)
         if visited[r]:
             continue
-        cycle: List[int] = []
+        cycle = []
         cur = r
         while not visited[cur]:
             visited[cur] = True
             cycle.append(cur)
-            cur = int(poly_succ_arr[cur])
+            cur = int(poly_succ[cur])
         n_term = min(cycle)
-        c_term = int(poly_pred_arr[n_term])
-        chains.append((n_term, c_term))
+        chains.append((n_term, int(poly_pred[n_term])))
 
-    # Emit edges: one root-jump or jump per chain, plus a polymer edge if
-    # the chain spans >1 residues. Chains that belong to the same
-    # biological chain as the preceding residue become internal jumps.
-    result: List[List[int]] = []
+    chains = sorted(chains, key=lambda c: c[0])
+    chem_parent = _chemical_spanning_forest(
+        chains, poly_succ, bti_p, irc_p, up_c, down_c, kinematic_c, n_conn, real_mask
+    )
+
+    # Every edge must start at a block some other edge ends at, so a polymer
+    # edge is split wherever a chemical edge leaves from its middle.
+    branch_blocks = {parent_res for parent_res, _, _ in chem_parent.values()}
+
+    result = []
     jump_idx = 0
-    for start, end in sorted(chains, key=lambda c: c[0]):
-        prev = start - 1
-        if (
-            prev >= 0
-            and bti_p[prev] >= 0
-            and chain_id_p[prev] == chain_id_p[start]
-        ):
-            result.append([int(EdgeType.jump), int(prev), int(start), jump_idx])
+    for ci, (start, end) in enumerate(chains):
+        if ci in chem_parent:
+            parent_res, parent_conn, entry = chem_parent[ci]
+            result.append([int(EdgeType.chemical), parent_res, entry, parent_conn])
         else:
-            result.append(
-                [int(EdgeType.root_jump), -1, int(start), jump_idx]
-            )
-        jump_idx += 1
-        if start != end:
-            result.append(
-                [int(EdgeType.polymer), int(start), int(end), -1]
-            )
+            entry = start
+            prev = start - 1
+            if prev >= 0 and bti_p[prev] >= 0 and chain_id_p[prev] == chain_id_p[start]:
+                # Only true jumps are numbered; a root jump is identified by
+                # its downstream block.
+                result.append([int(EdgeType.jump), prev, start, jump_idx])
+                jump_idx += 1
+            else:
+                result.append([int(EdgeType.root_jump), -1, start, -1])
+        # polymer edges run outward from the entry residue in both directions
+        for run_end in (start, end):
+            if entry == run_end:
+                continue
+            step = 1 if entry < run_end else -1
+            a = entry
+            for b in range(entry + step, run_end + step, step):
+                if b in branch_blocks and b != run_end:
+                    result.append([int(EdgeType.polymer), a, b, -1])
+                    a = b
+            result.append([int(EdgeType.polymer), a, run_end, -1])
     return result
+
+
+def _chemical_spanning_forest(
+    chains, poly_succ, bti_p, irc_p, up_c, down_c, kinematic_c, n_conn, real_mask
+):
+    """Which chemical bond, if any, builds each polymer chain.
+
+    Chains are contracted to nodes and the kinematic non-polymer bonds between
+    them are spanned breadth first from each component's lowest-index chain.
+    A bond reaching a chain already visited would close a cycle and is
+    dropped.
+
+    Returns a map from chain index to (parent residue, connection on it, the
+    residue it builds).
+    """
+    chain_of = np.full(len(real_mask), -1, dtype=np.int64)
+    for ci, (start, end) in enumerate(chains):
+        cur = start
+        chain_of[cur] = ci
+        while cur != end:
+            cur = int(poly_succ[cur])
+            chain_of[cur] = ci
+
+    incident = [[] for _ in chains]
+    for r in np.where(real_mask)[0]:
+        r = int(r)
+        bt = int(bti_p[r])
+        polymer = {int(up_c[bt]), int(down_c[bt])}
+        for c in range(int(n_conn[bt])):
+            if c in polymer or not kinematic_c[bt, c]:
+                continue
+            partner = int(irc_p[r, c, 0])
+            if partner < 0 or not real_mask[partner]:
+                continue
+            incident[chain_of[r]].append((r, c, partner))
+    for bonds in incident:
+        bonds.sort()
+
+    chem_parent = {}
+    seen = np.zeros(len(chains), dtype=bool)
+    for ci in range(len(chains)):
+        if seen[ci]:
+            continue
+        seen[ci] = True
+        queue = [ci]
+        while queue:
+            cur = queue.pop(0)
+            for r, c, partner in incident[cur]:
+                child = int(chain_of[partner])
+                if seen[child]:
+                    continue
+                seen[child] = True
+                chem_parent[child] = (r, c, partner)
+                queue.append(child)
+    return chem_parent
+
+
+# ---------------------------------------------------------------------------
+# Atom tree inside one block
+# ---------------------------------------------------------------------------
+
+
+def _bond_csgraph(bonds, weight, n_atoms):
+    weights = np.full(bonds.shape[0], weight, dtype=np.float32)
+    return sparse.csr_matrix((weights, (bonds[:, 0], bonds[:, 1])), shape=(n_atoms, n_atoms))
+
+
+def _tree_bond_indices(bt):
+    """The block type's bonds plus one tree-only edge into each unbonded fragment.
+
+    A block type may hold several molecules, such as a ligand and a
+    counter-ion. Its icoors place each further fragment from an atom of
+    another; that pair is the edge the kinematic tree follows.
+    """
+    bonds = np.asarray(bt.bond_indices, dtype=np.int64).reshape(-1, 2)
+
+    def components(edges):
+        graph = sparse.csr_matrix(
+            (np.ones(len(edges)), (edges[:, 0], edges[:, 1])),
+            shape=(bt.n_atoms, bt.n_atoms),
+        )
+        return csgraph.connected_components(graph, directed=False)
+
+    n_fragments, fragment = components(bonds)
+    if n_fragments == 1:
+        return bonds
+    joins = []
+    for i in range(bt.n_atoms):
+        parent_icoor = bt.icoors_ancestors[bt.at_to_icoor_ind[i], 0]
+        parent = bt.atom_to_idx.get(bt.icoors[parent_icoor].name)
+        if parent is not None and fragment[parent] != fragment[i]:
+            joins += [(i, parent), (parent, i)]
+    edges = np.concatenate([bonds, np.array(joins, dtype=np.int64).reshape(-1, 2)])
+    if components(edges)[0] != 1:
+        raise ValueError(
+            f"{bt.name}: its atoms form {n_fragments} unbonded fragments and its "
+            "icoors do not place each one from another, so no kinematic tree "
+            "reaches them all"
+        )
+    return edges
+
+
+def _block_tree(bt, entry_atom: int) -> np.ndarray:
+    """Parent of each atom of ``bt`` in the tree rooted at ``entry_atom``.
+
+    The tree is a spanning tree of the bond graph in which the central bond
+    of every named torsion is preferred, so that a ring is never cut at a
+    bond a torsion turns about. The entry atom's own entry is negative.
+    """
+    tor_bonds = np.array(
+        [
+            (uaids[1][0], uaids[2][0])
+            for uaids in bt.torsion_to_uaids.values()
+            if uaids[1][0] >= 0 and uaids[2][0] >= 0
+        ],
+        dtype=np.int64,
+    ).reshape(-1, 2)
+    graph = _bond_csgraph(_tree_bond_indices(bt), -1, bt.n_atoms) + _bond_csgraph(
+        tor_bonds, -0.125, bt.n_atoms
+    )
+    spanning_tree = csgraph.minimum_spanning_tree(graph.tocsr())
+    _, preds = csgraph.breadth_first_order(
+        spanning_tree, entry_atom, directed=False, return_predecessors=True
+    )
+    return preds
 
 
 # ---------------------------------------------------------------------------
@@ -285,46 +278,24 @@ def _build_pose_fold_forest(
 @pytree_dataclass
 @attrs.define(frozen=True, slots=False)
 class FoldForest:
-    """Batched fold-forest description for a :class:`PoseStack`.
+    """The fold trees of the poses in a :class:`PoseStack`.
 
-    Each tensor has a leading axis over the number of poses.
+    An edge is ``(type, start, end, index)``. ``type`` is an
+    :class:`EdgeType`. A polymer edge spans a contiguous run of blocks, each
+    joined to the next through its up and down connections. A jump edge joins
+    any two blocks and carries a jump index, unique and ascending from 0. A
+    root-jump edge joins the virtual root at the origin to its ``end`` block;
+    its ``start`` and ``index`` are -1. A chemical edge joins two blocks
+    through one non-polymeric bond and stores, in ``index``, the connection on
+    its start block that leads to its end block.
 
-    The core definition is the *edge*, a 4-tuple
-    ``(type, start_block, end_block, meta)``:
-
-    * ``type`` is an :class:`EdgeType` value (``polymer``, ``jump``,
-      ``chemical``, or ``root_jump``).
-    * ``start_block`` / ``end_block`` are block indices within the pose.
-      For ``root_jump`` edges ``start_block`` is ``-1`` (the root lives
-      at the global frame, not on a block).
-    * ``meta`` carries the *jump index* for ``jump`` edges (unique,
-      dense, starting from ``0``), and ``-1`` for ``polymer`` /
-      ``root_jump`` edges.
-
-    Attributes
-    ----------
-    edges: ``int32[n_poses, max_n_edges, 4]``
-        Padded edge table. Unused rows are ``-1``-filled.
-    n_edges: ``int32[n_poses]``
-        True number of edges per pose (length of the used prefix of
-        ``edges[i]``).
-    roots: ``int32[n_poses]``
-        Root block index per pose. When a pose has multiple root-jumps
-        the *first* root-jump's downstream block is reported; callers
-        that need the full list should filter ``edges`` directly.
-
-    Notes
-    -----
-    ``FoldForest`` is a pytree — it flows through ``jit`` / ``vmap`` /
-    ``grad`` / ``scan`` transparently. Construction uses numpy; the final
-    arrays are ``jax.Array`` (int32).
+    Fields:
+        edges: ``int32[n_poses, max_n_edges, 4]``, unused rows filled with -1.
+        n_edges: ``int32[n_poses]``.
     """
 
-    edges: Array  # int32[n_poses, max_n_edges, 4]
-    n_edges: Array  # int32[n_poses]
-    roots: Array  # int32[n_poses]
-
-    # ---------------- derived properties ----------------
+    edges: Array
+    n_edges: Array
 
     @property
     def n_poses(self) -> int:
@@ -334,133 +305,62 @@ class FoldForest:
     def max_n_edges(self) -> int:
         return int(self.edges.shape[1])
 
-    # ---------------- constructors ----------------
-
     @classmethod
-    def polymeric(cls, n_blocks_per_pose: Any) -> "FoldForest":
-        """Build the trivial polymer fold forest for a batch of chain-sized
-        poses.
+    def reasonable_fold_forest(cls, pose_stack: Any) -> "FoldForest":
+        """A fold forest for each pose from its backbone connectivity.
 
-        Each pose becomes a single chain:
+        Each chain is rooted with a root jump to its first residue. A gap
+        inside a chain becomes a jump from the residue before the gap to the
+        residue after it. A cyclic polymer is broken at the bond entering its
+        lowest-index residue. Every remaining kinematic connection becomes a
+        chemical edge, except one that would close a cycle.
 
-        * one ``root_jump`` edge landing on block 0 (jump index 0)
-        * one ``polymer`` edge spanning block 0 .. (n_blocks - 1)
-          (omitted when ``n_blocks == 1``)
-
-        Poses with zero real blocks are padded away (empty edge list).
-
-        Parameters
-        ----------
-        n_blocks_per_pose:
-            Shape ``[n_poses]`` int-like, or a scalar (single pose).
+        Chains are told apart by ``pose_stack.pdb_info.chain_labels``. Without it
+        every polymer segment counts as its own chain and gets a root jump.
         """
-        nbp = as_np(n_blocks_per_pose, dtype=np.int64).reshape(-1)
-        n_poses = int(nbp.shape[0])
-
-        # Each pose needs up to 2 edges (root-jump + polymer) when
-        # len > 1, else 1 edge. Reserve max_n_edges=2 always for a
-        # uniform padded shape.
-        max_n_edges = 2 if n_poses > 0 else 1
-        edges_np = np.full((n_poses, max_n_edges, 4), -1, dtype=np.int64)
-        n_edges_np = np.zeros(n_poses, dtype=np.int64)
-        roots_np = np.full(n_poses, -1, dtype=np.int64)
-
-        for p in range(n_poses):
-            n = int(nbp[p])
-            if n <= 0:
-                continue
-            # root-jump at block 0, jump index 0
-            edges_np[p, 0] = [int(EdgeType.root_jump), -1, 0, 0]
-            roots_np[p] = 0
-            count = 1
-            if n > 1:
-                edges_np[p, 1] = [int(EdgeType.polymer), 0, n - 1, -1]
-                count = 2
-            n_edges_np[p] = count
-
-        return cls(
-            edges=as_jnp(edges_np, dtype=jnp.int32),
-            n_edges=as_jnp(n_edges_np, dtype=jnp.int32),
-            roots=as_jnp(roots_np, dtype=jnp.int32),
-        )
-
-    @classmethod
-    def from_pose_stack(cls, ps: Any) -> "FoldForest":
-        """Build the default polymer + jump fold forest from a
-        :class:`PoseStack`.
-
-        Uses ``inter_residue_connections`` to detect chain breaks, emits
-        polymer edges within each chain, and a jump (or root-jump) per
-        chain. Non-polymer inter-residue connections (e.g. disulfides)
-        are ignored. Cyclic polymers are broken at the lowest-index bond.
-
-        This is the JAX analogue of upstream
-        ``FoldForest.reasonable_fold_forest``.
-        """
-        irc = as_np(ps.inter_residue_connections, dtype=np.int64)
-        bti = as_np(ps.block_type_ind, dtype=np.int64)
-        pbt = ps.packed_block_types
+        irc = np.asarray(pose_stack.inter_residue_connections, dtype=np.int64)
+        bti = np.asarray(pose_stack.block_type_ind, dtype=np.int64)
+        pbt = pose_stack.packed_block_types
         up_c, down_c = _pbt_up_down_conn_arrays(pbt)
+        n_conn = np.asarray(pbt.n_conn, dtype=np.int64)
+        kinematic_c = np.zeros((pbt.n_types, pbt.max_n_conn), dtype=bool)
+        for i, bt in enumerate(pbt.active_block_types):
+            for ind, conn in enumerate(bt.connections):
+                # Connections without the flag are treated as non-kinematic,
+                # so that a disulfide is never mistaken for a branch.
+                kinematic_c[i, ind] = getattr(conn, "kinematic", False)
 
-        # PoseStack in the JAX port has no ``chain_id`` field; synthesize
-        # one per-pose from the polymer connectivity.
-        chain_id = np.stack(
-            [_pose_chain_id(bti[p], irc[p], up_c, down_c) for p in range(bti.shape[0])],
-            axis=0,
-        )
+        pdb_info = getattr(pose_stack, "pdb_info", None)
+        chain_labels = getattr(pdb_info, "chain_labels", None)
+        n_poses, n_blocks = bti.shape
+
+        def chain_id(p):
+            if chain_labels is None:
+                return np.arange(n_blocks)
+            labels = list(chain_labels[p])
+            return np.array(labels + [None] * (n_blocks - len(labels)), dtype=object)
 
         all_pose_edges = [
-            _build_pose_fold_forest(bti[p], irc[p], up_c, down_c, chain_id[p])
-            for p in range(bti.shape[0])
+            _build_pose_fold_forest(bti[p], irc[p], up_c, down_c, kinematic_c, n_conn, chain_id(p))
+            for p in range(n_poses)
         ]
-
         max_n_edges = max((len(e) for e in all_pose_edges), default=1)
-        n_poses = bti.shape[0]
-
-        edges_np = np.full((n_poses, max_n_edges, 4), -1, dtype=np.int64)
-        n_edges_np = np.zeros(n_poses, dtype=np.int64)
-        roots_np = np.full(n_poses, -1, dtype=np.int64)
-
+        edges = np.full((n_poses, max_n_edges, 4), -1, dtype=np.int64)
         for p, edges_p in enumerate(all_pose_edges):
-            n = len(edges_p)
-            if n > 0:
-                edges_np[p, :n] = edges_p
-            n_edges_np[p] = n
-            # First root-jump's downstream block is the canonical root.
-            for row in edges_p:
-                if row[0] == int(EdgeType.root_jump):
-                    roots_np[p] = row[2]
-                    break
-
-        return cls(
-            edges=as_jnp(edges_np, dtype=jnp.int32),
-            n_edges=as_jnp(n_edges_np, dtype=jnp.int32),
-            roots=as_jnp(roots_np, dtype=jnp.int32),
-        )
+            if edges_p:
+                edges[p, : len(edges_p)] = edges_p
+        return cls.from_edges(edges)
 
     @classmethod
-    def from_edges(cls, edges: Any, roots: Optional[Any] = None) -> "FoldForest":
-        """Construct from a pre-built ``[n_poses, max_n_edges, 4]`` edge
-        table. ``n_edges`` is inferred from non-sentinel rows; ``roots``
-        is inferred from the first ``root_jump`` edge of each pose when
-        not supplied.
+    def from_edges(cls, edges: Any) -> "FoldForest":
+        """Construct a fold forest from a padded ``[pose, edge, 4]`` edge array.
+
+        Unused entries have -1 in their edge-type column.
         """
-        edges_np = as_np(edges, dtype=np.int64)
-        n_poses, max_n_edges, _ = edges_np.shape
-        n_edges_np = np.sum(edges_np[:, :, 0] != -1, axis=1).astype(np.int64)
-        if roots is None:
-            roots_np = np.full(n_poses, -1, dtype=np.int64)
-            for p in range(n_poses):
-                for j in range(max_n_edges):
-                    if edges_np[p, j, 0] == int(EdgeType.root_jump):
-                        roots_np[p] = edges_np[p, j, 2]
-                        break
-        else:
-            roots_np = as_np(roots, dtype=np.int64)
+        edges = np.asarray(edges, dtype=np.int64)
         return cls(
-            edges=as_jnp(edges_np, dtype=jnp.int32),
-            n_edges=as_jnp(n_edges_np, dtype=jnp.int32),
-            roots=as_jnp(roots_np, dtype=jnp.int32),
+            edges=as_jnp(edges, dtype=jnp.int32),
+            n_edges=as_jnp(np.sum(edges[:, :, 0] != -1, axis=1), dtype=jnp.int32),
         )
 
     # ---------------- validation ----------------
@@ -482,7 +382,7 @@ class FoldForest:
             any edge (which is only safe when there are no padding blocks
             beyond the last referenced block).
         """
-        edges = as_np(self.edges, dtype=np.int64)
+        edges = np.asarray(self.edges, dtype=np.int64)
         n_poses, max_n_edges, _ = edges.shape
 
         if n_blocks_per_pose is None:
@@ -497,7 +397,7 @@ class FoldForest:
                 nb[p] = mx + 1
             n_blocks = nb
         else:
-            n_blocks = as_np(n_blocks_per_pose, dtype=np.int64).reshape(-1)
+            n_blocks = np.asarray(n_blocks_per_pose, dtype=np.int64).reshape(-1)
 
         errors: List[str] = []
 
@@ -588,19 +488,14 @@ class FoldForest:
                     if c == 0:
                         continue
                     if c > 1 or color[j] == 1:
-                        errors.append(
-                            f"FOLD FOREST ERROR: Cycle detected in pose "
-                            f"{p} at block {j}"
-                        )
+                        errors.append(f"FOLD FOREST ERROR: Cycle detected in pose {p} at block {j}")
                         found_cycle = True
                         break
                     color[j] = 1
                     queue.append(j)
             for j in range(nb_p):
                 if color[j] != 1:
-                    errors.append(
-                        f"FOLD FOREST ERROR: Block {j} unreachable in pose {p}"
-                    )
+                    errors.append(f"FOLD FOREST ERROR: Block {j} unreachable in pose {p}")
 
         # -- Step 4: jumps numbered contiguously from 0, no repeats. --
         for p in range(n_poses):
@@ -619,7 +514,7 @@ class FoldForest:
                         f"negative jump index"
                         if idx < 0
                         else f"FOLD FOREST ERROR: Jump edge {j} in pose {p} "
-                             f"has out-of-range jump index {idx}"
+                        f"has out-of-range jump index {idx}"
                     )
                     continue
                 if idx in seen:
@@ -644,306 +539,184 @@ class FoldForest:
 
     # ---------------- kinforest construction ----------------
 
-    def build_kinforest(self, ps: Any):
-        """Build a simplified atom-level :class:`KinForest` for this
-        fold forest and pose-stack.
+    def kinematic_data(self, pose_stack: Any):
+        """Build the atom-level kinematic forest and its bookkeeping.
 
-        This is **not** a faithful port of the generational scan-ordering
-        builder from upstream ``tmol.kinematics.scan_ordering``. It
-        produces a single-pose (or per-pose concatenated) KinForest that
-        is *topologically* correct — every real atom has a parent that
-        was emitted earlier, the three-atom reference frame is well-
-        defined, and jumps / root-jumps land on the right atoms — but
-        does not attempt to minimize the number of generations or
-        replicate the C++ scan paths.
-
-        Walk
-        ----
-        * Node ``0`` is the global root (``NodeType.root``) with
-          ``id=-1`` and self-referencing frame indices.
-        * For each pose, each tree in the fold forest is entered via a
-          single jump or root-jump node. That node lands on the
-          *first atom* of the root block (or jump destination block).
-        * Polymer edges are walked block by block from ``start`` to
-          ``end``. For each block, atoms are emitted in icoor-tree order
-          (``RefinedResidueType.icoors_ancestors``). The first atom of
-          block ``b`` (b > 0 within the edge) is parented to the last
-          atom of block ``b - 1`` that is marked as the ``up``
-          connection atom (if any); otherwise the first atom is parented
-          to the previous block's last emitted atom.
-        * Reference-frame indices ``(frame_x, frame_y, frame_z)`` are
-          set to ``(self, parent, grandparent)`` — where "grandparent"
-          falls back to the parent when no grandparent exists.
-
-        Returns
-        -------
-        :class:`jtmol.kinematics.datatypes.KinForest`
+        Returns:
+            forest: the :class:`KinForest`; node 0 is the root.
+            keep_dof_fixed: ``bool[n_nodes, 9]`` degrees of freedom that
+                duplicate a jump's and must never be minimized.
+            atom_for_jump: ``int32[n_poses, max_n_jumps, 2]`` block and atom
+                of the node carrying each numbered jump, -1 where absent.
+            atom_for_root_jump: ``int32[n_poses, max_n_blocks]`` atom carrying
+                the root jump of each root-jump block, -1 elsewhere.
         """
-        # Local import to avoid a circular dependency at module load time.
-        from jtmol.kinematics.datatypes import KinForest, NodeType
+        from jtmol.kinematics.datatypes import BondDOFTypes, KinForest, NodeType
 
-        edges = as_np(self.edges, dtype=np.int64)
-        n_edges_arr = as_np(self.n_edges, dtype=np.int64)
-        bti = as_np(ps.block_type_ind, dtype=np.int64)
-        bco = as_np(ps.block_coord_offset, dtype=np.int64)
-        pbt = ps.packed_block_types
-        n_atoms_per_type = as_np(pbt.n_atoms, dtype=np.int64)
-        conn_atoms = as_np(pbt.conn_atoms, dtype=np.int64)
-        up_c, down_c = _pbt_up_down_conn_arrays(pbt)
+        edges = np.asarray(self.edges, dtype=np.int64)
+        bti = np.asarray(pose_stack.block_type_ind, dtype=np.int64)
+        bco = np.asarray(pose_stack.block_coord_offset, dtype=np.int64)
+        irc = np.asarray(pose_stack.inter_residue_connections, dtype=np.int64)
+        block_types = pose_stack.packed_block_types.active_block_types
+        n_poses, n_blocks = bti.shape
+        max_n_atoms = int(pose_stack.max_n_atoms_per_pose)
 
-        n_poses = bti.shape[0]
-        max_n_atoms_per_pose = int(ps.max_n_atoms_per_pose)
-        atom_offset = np.arange(n_poses, dtype=np.int64) * max_n_atoms_per_pose
+        # Tree over pose atoms, addressed by their index into the flattened
+        # coordinates. -1: child of the root. -2: not part of the forest.
+        parent_id = np.full(n_poses * max_n_atoms, -2, dtype=np.int64)
+        jump_id = np.zeros(n_poses * max_n_atoms, dtype=bool)
+        n_jumps = int((edges[:, :, 0] == EdgeType.jump).sum(axis=1).max(initial=0))
+        atom_for_jump = np.full((n_poses, max(n_jumps, 1), 2), -1, dtype=np.int32)
+        atom_for_root_jump = np.full((n_poses, n_blocks), -1, dtype=np.int32)
+        trees: dict = {}
 
-        # Initialise growable node lists; entry 0 is the root node.
-        ids: List[int] = [-1]
-        doftypes: List[int] = [int(NodeType.root)]
-        parents: List[int] = [0]
-        frame_xs: List[int] = [0]
-        frame_ys: List[int] = [0]
-        frame_zs: List[int] = [0]
+        def atom_id(p, b, atom):
+            return p * max_n_atoms + int(bco[p, b]) + int(atom)
 
-        # Global atom-index (in pose-stack coord layout) -> KFO index.
-        # Missing atoms will simply not be emitted.
-        to_kfo: dict = {}
+        def conn_atom(p, b, conn):
+            return int(block_types[bti[p, b]].ordered_connection_atoms[conn])
 
-        def emit(
-            id_: int,
-            doftype: int,
-            parent: int,
-            frame_x: int,
-            frame_y: int,
-            frame_z: int,
-        ) -> int:
-            idx = len(ids)
-            ids.append(id_)
-            doftypes.append(doftype)
-            parents.append(parent)
-            frame_xs.append(frame_x)
-            frame_ys.append(frame_y)
-            frame_zs.append(frame_z)
-            return idx
+        def jump_atom(p, b):
+            return int(block_types[bti[p, b]].default_jump_connection_atom_index)
 
-        def emit_block(
-            p: int,
-            b: int,
-            first_atom_parent_kfo: int,
-            first_atom_doftype: int,
-        ) -> Optional[int]:
-            """Emit all atoms of block ``b`` in pose ``p`` in icoor order.
-
-            ``first_atom_parent_kfo`` is the KFO index that should become
-            the parent of this block's first emitted atom (either a jump
-            node, or the ``up`` atom of the previous block in a polymer
-            walk, or the previous block's last atom as a fallback).
-            ``first_atom_doftype`` is the doftype assigned to that atom —
-            typically ``bond``, but ``jump`` when entering via a jump.
-
-            Returns the KFO index of this block's ``up``-connection atom
-            (i.e. the atom that the *next* polymer block should be
-            parented to), or the last emitted atom if no up connection
-            exists, or ``None`` if the block is padding.
-            """
-            bt = int(bti[p, b])
-            if bt < 0:
-                return None
-            n_at = int(n_atoms_per_type[bt])
-            if n_at == 0:
-                return None
-
-            # Per-atom ancestor table in local block indices.
-            rt = pbt.active_block_types[bt]
-            ancestors_local = getattr(rt, "icoors_ancestors", None)
-            if ancestors_local is None:
-                # Fall back to a flat parent=previous-atom chain.
-                ancestors_local = np.stack(
-                    [
-                        np.clip(np.arange(n_at) - 1, 0, None),
-                        np.clip(np.arange(n_at) - 2, 0, None),
-                        np.clip(np.arange(n_at) - 3, 0, None),
-                    ],
-                    axis=1,
-                ).astype(np.int64)
-            ancestors_local = np.asarray(ancestors_local, dtype=np.int64)
-
-            global_base = int(bco[p, b]) + int(atom_offset[p])
-            # Map local atom index -> KFO index as we emit.
-            local_to_kfo: dict = {}
-
-            for a in range(n_at):
-                global_atom = global_base + a
-                if a == 0:
-                    parent_kfo = first_atom_parent_kfo
-                    dof = first_atom_doftype
-                    # Frame y/z fall back to the parent's own frame if we
-                    # don't yet have a local grandparent.
-                    frame_y_kfo = parent_kfo
-                    frame_z_kfo = (
-                        parents[parent_kfo] if parent_kfo != 0 else 0
-                    )
-                else:
-                    # Local ancestors: (parent, gp, ggp) in block-local
-                    # atom indices. Indices < 0 map to the block's first
-                    # atom (already emitted).
-                    par_local = int(ancestors_local[a, 0])
-                    gp_local = int(ancestors_local[a, 1])
-                    if par_local < 0 or par_local >= a:
-                        par_local = a - 1
-                    if gp_local < 0 or gp_local >= a:
-                        gp_local = max(par_local - 1, 0)
-                    parent_kfo = local_to_kfo[par_local]
-                    frame_y_kfo = parent_kfo
-                    frame_z_kfo = local_to_kfo.get(gp_local, parent_kfo)
-                    dof = int(NodeType.bond)
-
-                my_kfo = emit(
-                    id_=global_atom,
-                    doftype=dof,
-                    parent=parent_kfo,
-                    frame_x=0,  # frame_x = self; filled in below
-                    frame_y=frame_y_kfo,
-                    frame_z=frame_z_kfo,
+        def place(p, b, entry, entry_parent, is_jump=False):
+            """Hang block ``b``, entered at atom ``entry``, below ``entry_parent``."""
+            if bti[p, b] < 0 or parent_id[atom_id(p, b, entry)] != -2:
+                raise ValueError(
+                    f"fold forest reaches block {b} of pose {p} twice, or it is not a real block"
                 )
-                # Patch frame_x to self after we know our own KFO index.
-                frame_xs[my_kfo] = my_kfo
-                local_to_kfo[a] = my_kfo
-                to_kfo[global_atom] = my_kfo
+            key = (int(bti[p, b]), entry)
+            if key not in trees:
+                trees[key] = _block_tree(block_types[key[0]], entry)
+            preds = trees[key]
+            first = atom_id(p, b, 0)
+            parent_id[first : first + len(preds)] = first + preds
+            parent_id[first + entry] = entry_parent
+            jump_id[first + entry] = is_jump
 
-            # Determine the "up" connection atom for this block, for use
-            # by the next block in a polymer walk.
-            up_ind = int(up_c[bt])
-            if up_ind >= 0:
-                up_atom_local = int(conn_atoms[bt, up_ind])
-                if 0 <= up_atom_local < n_at:
-                    return local_to_kfo[up_atom_local]
-            # Fallback: the last emitted atom.
-            return local_to_kfo[n_at - 1]
-
-        def block_down_atom_kfo(p: int, b: int) -> Optional[int]:
-            """Return the KFO index of block ``b``'s ``down`` atom if
-            that block has already been emitted; otherwise ``None``."""
-            bt = int(bti[p, b])
-            if bt < 0:
-                return None
-            down_ind = int(down_c[bt])
-            if down_ind < 0:
-                return None
-            down_atom_local = int(conn_atoms[bt, down_ind])
-            global_atom = (
-                int(bco[p, b]) + int(atom_offset[p]) + down_atom_local
-            )
-            return to_kfo.get(global_atom)
-
-        # Emit atoms pose by pose. For each pose we first plant the
-        # root-jump trees and then extend them through polymer / jump
-        # edges. We make a single pass in edge order, which is valid
-        # because ``from_pose_stack`` lists root-jumps before their
-        # descendants.
         for p in range(n_poses):
-            ne = int(n_edges_arr[p])
-            # First, identify every polymer edge's start to know where
-            # polymer walks begin from.
-            polymer_starts: dict = {}
-            for j in range(ne):
-                t = int(edges[p, j, 0])
-                if t == int(EdgeType.polymer):
-                    polymer_starts[int(edges[p, j, 1])] = int(edges[p, j, 2])
+            for kind, start, end, index in edges[p]:
+                if kind == EdgeType.root_jump:
+                    place(p, end, jump_atom(p, end), -1, is_jump=True)
+                    atom_for_root_jump[p, end] = jump_atom(p, end)
+                elif kind == EdgeType.jump:
+                    above = atom_id(p, start, jump_atom(p, start))
+                    place(p, end, jump_atom(p, end), above, is_jump=True)
+                    atom_for_jump[p, index] = (end, jump_atom(p, end))
+                elif kind == EdgeType.polymer:
+                    step = 1 if start < end else -1
+                    for b in range(start + step, end + step, step):
+                        bt, bt_prev = block_types[bti[p, b]], block_types[bti[p, b - step]]
+                        if step == 1:
+                            enter, leave = bt.down_connection_ind, bt_prev.up_connection_ind
+                        else:
+                            enter, leave = bt.up_connection_ind, bt_prev.down_connection_ind
+                        above = atom_id(p, b - step, conn_atom(p, b - step, leave))
+                        place(p, b, conn_atom(p, b, enter), above)
+                elif kind == EdgeType.chemical:
+                    partner, partner_conn = irc[p, start, index]
+                    if partner != end:
+                        raise ValueError(
+                            f"chemical edge {start}->{end} of pose {p}: connection "
+                            f"{index} of block {start} leads to block {partner}"
+                        )
+                    above = atom_id(p, start, conn_atom(p, start, index))
+                    place(p, end, conn_atom(p, end, partner_conn), above)
+            unreached = [
+                b for b in range(n_blocks) if bti[p, b] >= 0 and parent_id[atom_id(p, b, 0)] == -2
+            ]
+            if unreached:
+                raise ValueError(f"fold forest does not reach blocks {unreached} of pose {p}")
 
-            def walk_polymer(p: int, start: int, end: int, parent_kfo: int) -> None:
-                """Emit a polymer chain from ``start`` to ``end`` (inclusive)
-                whose first block is parented to ``parent_kfo`` via a jump
-                / root-jump."""
-                step = 1 if start <= end else -1
-                prev_up_kfo = parent_kfo
-                prev_dof = int(NodeType.jump)
-                for b in range(start, end + step, step):
-                    # For the first block of the walk, the incoming
-                    # connection is the jump; for subsequent blocks, it's
-                    # a polymer bond so doftype=bond.
-                    new_up = emit_block(
-                        p,
-                        b,
-                        first_atom_parent_kfo=prev_up_kfo,
-                        first_atom_doftype=prev_dof,
-                    )
-                    if new_up is None:
-                        break
-                    prev_up_kfo = new_up
-                    prev_dof = int(NodeType.bond)
+        # Number the nodes breadth first with siblings in atom order.
+        # Plain Python loops over atoms; this is the setup of the kinforest.
+        ids = np.nonzero(parent_id != -2)[0]
+        children_by_id: dict = {-1: []}
+        for i in ids:
+            children_by_id.setdefault(int(parent_id[i]), []).append(int(i))
+        order = [-1]
+        for i in order:
+            order.extend(children_by_id.get(i, ()))
+        node_of = {atom: node for node, atom in enumerate(order)}
+        n_nodes = len(order)
+        node_id = np.asarray(order, dtype=np.int64)
+        parent = np.zeros(n_nodes, dtype=np.int64)
+        parent[1:] = [node_of[int(parent_id[i])] for i in order[1:]]
+        is_jump = np.zeros(n_nodes, dtype=bool)
+        is_jump[1:] = jump_id[node_id[1:]]
+        children = [[node_of[c] for c in children_by_id.get(i, ())] for i in order]
 
-            for j in range(ne):
-                row = edges[p, j]
-                t = int(row[0])
-                if t == int(EdgeType.root_jump):
-                    end_b = int(row[2])
-                    # Emit root-jump node landing on end block's first
-                    # atom.
-                    # First atom of the root block is handled inside
-                    # emit_block with doftype=jump; it is parented to the
-                    # global root (KFO index 0).
-                    if end_b in polymer_starts:
-                        # Fuse with polymer edge starting at end_b.
-                        walk_polymer(
-                            p, end_b, polymer_starts[end_b], parent_kfo=0
-                        )
-                    else:
-                        emit_block(
-                            p,
-                            end_b,
-                            first_atom_parent_kfo=0,
-                            first_atom_doftype=int(NodeType.jump),
-                        )
-                elif t == int(EdgeType.jump):
-                    start_b = int(row[1])
-                    end_b = int(row[2])
-                    # Parent = down-connection atom (if any) of
-                    # start_b, or fallback to start_b's last atom.
-                    parent_kfo = block_down_atom_kfo(p, start_b)
-                    if parent_kfo is None:
-                        # start_b may not have been emitted yet; emit it.
-                        emit_block(
-                            p,
-                            start_b,
-                            first_atom_parent_kfo=0,
-                            first_atom_doftype=int(NodeType.jump),
-                        )
-                        parent_kfo = block_down_atom_kfo(p, start_b)
-                        if parent_kfo is None:
-                            # Fallback: last atom of start_b we just emitted.
-                            bt = int(bti[p, start_b])
-                            last_local = int(n_atoms_per_type[bt]) - 1
-                            parent_kfo = to_kfo[
-                                int(bco[p, start_b])
-                                + int(atom_offset[p])
-                                + last_local
-                            ]
-                    if end_b in polymer_starts:
-                        walk_polymer(
-                            p,
-                            end_b,
-                            polymer_starts[end_b],
-                            parent_kfo=parent_kfo,
-                        )
-                    else:
-                        emit_block(
-                            p,
-                            end_b,
-                            first_atom_parent_kfo=parent_kfo,
-                            first_atom_doftype=int(NodeType.jump),
-                        )
-                # polymer edges handled via ``walk_polymer``; chemical
-                # edges are currently unsupported (treated as no-op in
-                # this simplified builder).
+        # Frames: a bonded atom is oriented by itself, its parent and its
+        # grandparent. A jump atom has no bonded ancestors, so it and its
+        # children are oriented by two of its descendants, c1 and c2.
+        frame_x = np.arange(n_nodes)
+        frame_y = parent.copy()
+        frame_z = parent[parent]
 
-        arr = lambda xs: jnp.asarray(np.asarray(xs, dtype=np.int32), dtype=jnp.int32)
-        return KinForest(
-            id=arr(ids),
-            doftype=arr(doftypes),
-            parent=arr(parents),
-            frame_x=arr(frame_xs),
-            frame_y=arr(frame_ys),
-            frame_z=arr(frame_zs),
+        def bonded_children(i):
+            return [c for c in children[i] if not is_jump[c]]
+
+        def stub_atoms(jump):
+            while True:
+                kids = bonded_children(jump)
+                grand = bonded_children(kids[0]) if kids else []
+                if grand:
+                    return kids[0], grand[0]
+                if len(kids) > 1:
+                    return kids[0], kids[1]
+                if parent[jump] == jump:
+                    return -1, -1  # a lone atom, such as a metal ion
+                jump = parent[jump]
+
+        for i in np.nonzero(is_jump)[0]:
+            kids = bonded_children(i)
+            own_stub = len(kids) > 1 or (len(kids) == 1 and bonded_children(kids[0]))
+            if parent[i] == 0 or own_stub:
+                c1, c2 = stub_atoms(i)
+                if c1 < 0:
+                    continue
+                frame_x[i], frame_y[i], frame_z[i] = c1, i, c2
+                frame_x[c1], frame_y[c1], frame_z[c1] = c1, i, c2
+                for child in kids:
+                    if child != c1:
+                        frame_x[child], frame_y[child], frame_z[child] = child, i, c1
+            else:
+                c1, c2 = stub_atoms(parent[i])
+                if c1 < 0:
+                    continue
+                frame_x[i], frame_y[i], frame_z[i] = c1, i, c2
+                for child in kids:
+                    frame_x[child], frame_y[child], frame_z[child] = c1, i, c2
+
+        # Degrees of freedom of the atoms that define a jump's frame repeat
+        # the jump's own rotation and stay fixed.
+        phi_p, theta, phi_c = BondDOFTypes.phi_p, BondDOFTypes.theta, BondDOFTypes.phi_c
+        keep = np.zeros((n_nodes, 9), dtype=bool)
+        keep[is_jump, 6:] = True
+        for atom in range(1, n_nodes):
+            if is_jump[atom]:
+                continue
+            above = parent[atom]
+            if is_jump[above]:
+                if frame_y[above] == atom:
+                    keep[atom, [theta, phi_p]] = True
+                elif frame_z[above] == atom:
+                    keep[atom, phi_p] = True
+            elif is_jump[parent[above]] and frame_z[parent[above]] == atom:
+                keep[above, phi_c] = True
+                keep[atom, phi_p] = True
+
+        doftype = np.where(is_jump, int(NodeType.jump), int(NodeType.bond))
+        doftype[0] = int(NodeType.root)
+        forest = KinForest(
+            id=as_jnp(node_id, dtype=jnp.int32),
+            doftype=as_jnp(doftype, dtype=jnp.int32),
+            parent=as_jnp(parent, dtype=jnp.int32),
+            frame_x=as_jnp(frame_x, dtype=jnp.int32),
+            frame_y=as_jnp(frame_y, dtype=jnp.int32),
+            frame_z=as_jnp(frame_z, dtype=jnp.int32),
         )
+        return forest, keep, atom_for_jump, atom_for_root_jump
 
 
 __all__ = ["EdgeType", "FoldForest"]

@@ -33,34 +33,70 @@ range of a bio-force-field Hessian degrades eigenvalue precision.
 
 from __future__ import annotations
 
+import functools
 from typing import Any, Optional
 
 import jax
 import jax.numpy as jnp
+import numpy as np
 
 # Boltzmann constant in Rosetta energy units (~kcal/mol) at 298 K.
-# ponytail: REU ≈ kcal/mol; absolute B-factor scale is approximate, but
-# the *correlation* with experiment (the useful signal) is scale-free.
+# REU is taken as kcal/mol, so the absolute B-factor scale is approximate;
+# the *correlation* with experiment does not depend on the scale.
 _KT_298 = 0.593  # kcal/mol
 _B_PREFACTOR = 8.0 * jnp.pi**2 / 3.0  # Debye-Waller: B = 8π²/3 · <Δr²>
+
+# Margin in Å kept on the neighbour list beyond each pair cutoff. The list is
+# built at the point the Hessian is taken, so the margin only has to absorb
+# rounding in the distance test. It cannot be zero: the switching polynomials
+# reach the cutoff with zero value and slope but finite curvature, so a pair
+# dropped just inside the cutoff would remove curvature of order 1.
+_LIST_SKIN = 0.1
+# Columns of the Hessian evaluated per vmapped HVP on the neighbour list.
+_COLUMN_BATCH = 16
 
 
 def real_atom_indices(pose_stack: Any, pose: int = 0) -> jax.Array:
     """Flat indices of the real (non-padding) atoms in one pose's coord slab.
 
-    Reuses the scoring layer's ``pose_atom_block_index`` so the mask is
-    identical to what the energy terms see, with no separate bookkeeping.
+    Uses the scoring layer's real-atom mask, so it is identical to what the
+    energy terms see.
     """
-    from jtmol.score.common.count_pair import pose_atom_block_index
+    from jtmol.score.common.count_pair import pose_atom_real_mask
 
-    pbt = pose_stack.packed_block_types
-    _, _, atom_is_real = pose_atom_block_index(
+    atom_is_real = pose_atom_real_mask(
         jnp.asarray(pose_stack.block_type_ind),
         jnp.asarray(pose_stack.block_coord_offset),
-        jnp.asarray(pbt.n_atoms),
+        jnp.asarray(pose_stack.packed_block_types.n_atoms),
         int(pose_stack.coords.shape[1]),
     )
     return jnp.where(atom_is_real[pose])[0]
+
+
+@functools.lru_cache(maxsize=8)
+def _list_hvp(energy_fn):
+    """Compiled ``(args, x, V) -> H @ V[b]`` for a neighbour-list energy.
+
+    ``energy_fn`` is the pure energy of a :class:`~jtmol.nonbonded.full_score.FastScorer`
+    and ``args`` its arrays. They are arguments, so one compilation serves
+    every point and every structure whose padded arrays have the same shapes.
+    ``x`` is the padded point ``[1, N, 3]`` and ``V`` a batch of tangents
+    ``[b, 1, N, 3]``.
+    """
+
+    def products(args, x, V):
+        grad = jax.grad(lambda c: energy_fn(*args, c).sum())
+        return jax.vmap(lambda v: jax.jvp(grad, (x,), (v,))[1])(V)
+
+    return jax.jit(products)
+
+
+def _on_list(score_function: Any, pose_stack: Any, slab: jax.Array):
+    """The list scorer built at ``slab`` and the padded point."""
+    from jtmol.nonbonded.full_score import fast_scorer
+
+    scorer = fast_scorer(pose_stack, slab[None], score_function, skin=_LIST_SKIN)
+    return scorer, scorer.pad(slab[None])
 
 
 def energy_hessian(
@@ -68,6 +104,8 @@ def energy_hessian(
     pose_stack: Any,
     coords: Optional[jax.Array] = None,
     pose: int = 0,
+    *,
+    neighbor_list: bool = True,
 ) -> tuple[jax.Array, jax.Array]:
     """Dense energy Hessian over the real atoms of one pose.
 
@@ -75,23 +113,43 @@ def energy_hessian(
     xyz-major: rows ``[a0x, a0y, a0z, a1x, ...]``) and ``atom_idx`` maps
     the M Hessian atoms back to slots in the pose coord slab.
 
-    Assembled column-by-column via ``lax.map`` over Hessian-vector
-    products of the identity basis. This is *sequential* on purpose:
-    ``jax.hessian`` (batched forward-over-reverse) would materialise all
-    3M tangents at once, and because jtmol's LJ/elec terms build dense
-    ``[N, N]`` pair tensors that blows up to tens of GB even for a small
-    protein. Column assembly keeps peak memory at ~one energy evaluation,
-    trading it for 3M sequential HVPs. For large systems where even the
-    ``[3M, 3M]`` matrix is too big, use :func:`hvp` with an iterative
-    eigensolver and never form ``H``.
+    Assembled from Hessian-vector products of the identity basis, so peak
+    memory is that of a few HVPs plus the matrix. On the neighbour list the
+    columns are evaluated ``_COLUMN_BATCH`` at a time by one compiled function
+    that later calls reuse. With ``neighbor_list=False`` they are evaluated
+    one at a time, because the dense score function holds ``[N, N]`` pair
+    tensors and a batch of tangents through those runs to tens of GB even for
+    a small protein. See :func:`hvp` for ``neighbor_list``. For systems where
+    the ``[3M, 3M]`` matrix itself is too big, use :func:`hvp` with an
+    iterative eigensolver and never form ``H``.
     """
-    matvec, atom_idx = hvp(score_function, pose_stack, pose, coords=coords)
-    n = 3 * atom_idx.shape[0]
-    # dtype must match the HVP primal (x0) or jvp rejects the tangent.
-    basis = jnp.eye(n, dtype=jnp.result_type(float))
-    # lax.map is sequential -> memory O(one HVP), not O(3M HVPs).
-    cols = jax.lax.map(matvec, basis)  # [3M, 3M], cols[i] = H @ e_i
-    H = cols.T
+    if not neighbor_list:
+        matvec, atom_idx = hvp(score_function, pose_stack, pose, coords=coords, neighbor_list=False)
+        # dtype must match the HVP primal (x0) or jvp rejects the tangent.
+        basis = jnp.eye(3 * atom_idx.shape[0], dtype=jnp.result_type(float))
+        H = jax.lax.map(matvec, basis).T  # column i is H @ e_i
+        return 0.5 * (H + H.T), atom_idx  # symmetrise away float asymmetry
+
+    dtype = jnp.result_type(float)
+    slab = jnp.asarray(coords if coords is not None else pose_stack.coords, dtype=dtype)[pose]
+    atom_idx = real_atom_indices(pose_stack, pose)
+    scorer, x = _on_list(score_function, pose_stack[pose], slab)
+    products = _list_hvp(scorer.energy_fn)
+    # Flat position in the padded point of each Hessian row.
+    rows = (3 * np.asarray(atom_idx)[:, None] + np.arange(3)).reshape(-1)
+    n = rows.size
+    H = np.empty((n, n), dtype=dtype)
+    for start in range(0, n, _COLUMN_BATCH):
+        # The last batch keeps the full width, with zero tangents, so every
+        # call has the same shapes.
+        cols = rows[start : start + _COLUMN_BATCH]
+        V = np.zeros((_COLUMN_BATCH, x.size), dtype=dtype)
+        V[np.arange(cols.size), cols] = 1.0
+        out = products(scorer.args, x, V.reshape((_COLUMN_BATCH,) + x.shape))
+        H[:, start : start + cols.size] = (
+            np.asarray(out).reshape(_COLUMN_BATCH, -1)[: cols.size, rows].T
+        )
+    H = jnp.asarray(H)
     return 0.5 * (H + H.T), atom_idx  # symmetrise away float asymmetry
 
 
@@ -100,31 +158,51 @@ def hvp(
     pose_stack: Any,
     pose: int = 0,
     coords: Optional[jax.Array] = None,
+    *,
+    neighbor_list: bool = True,
 ) -> tuple[Any, jax.Array]:
     """Matrix-free Hessian-vector-product closure ``matvec(v)`` over real atoms.
 
     Returns ``(matvec, atom_idx)``. ``matvec`` takes and returns a flat
-    ``[3M]`` vector and costs ~4 energy evaluations, never materialising
-    the ``[3M, 3M]`` matrix. Feed it to a Lanczos/LOBPCG eigensolver for
-    the low-frequency modes of large systems. Pattern: forward-over-
-    reverse ``jvp(grad(E))`` (JAX autodiff cookbook).
+    ``[3M]`` vector and never materialises the ``[3M, 3M]`` matrix. Feed it to
+    a Lanczos/LOBPCG eigensolver for the low-frequency modes of large systems.
+    Pattern: forward-over-reverse ``jvp(grad(E))`` (JAX autodiff cookbook).
+
+    ``neighbor_list=True`` evaluates the pair terms through
+    :func:`jtmol.fast_scorer` on a list built at the Hessian's own
+    coordinates, which costs O(N) per product where the dense score function
+    costs O(N²). The two give the same matrix: every pair term is exactly
+    zero beyond its cutoff, in value, slope and curvature, and a Hessian is
+    taken at one fixed point, so the list never goes stale. The product is
+    compiled once for the scorer's padded array shapes and reused by later
+    calls with the same shapes. Pass ``neighbor_list=False`` for a score
+    function ``fast_scorer`` rejects, such as one built with
+    ``soft_core_rep``.
     """
-    state = score_function.setup_for_pose_stack(pose_stack)
     # Promote to the active float width (float64 when x64 is enabled) so
     # the Hessian spectrum is precise; jvp needs primal/tangent dtypes to
     # match, so the identity basis in energy_hessian follows x0.dtype.
     dtype = jnp.result_type(float)
-    slab = jnp.asarray(
-        coords if coords is not None else pose_stack.coords, dtype=dtype
-    )[pose]
+    slab = jnp.asarray(coords if coords is not None else pose_stack.coords, dtype=dtype)[pose]
     atom_idx = real_atom_indices(pose_stack, pose)
     x0 = slab[atom_idx]
+    one_pose = pose_stack[pose]
+
+    if neighbor_list:
+        scorer, x = _on_list(score_function, one_pose, slab)
+        products = _list_hvp(scorer.energy_fn)
+
+        def matvec(v_flat: jax.Array) -> jax.Array:
+            v = jnp.zeros_like(x).at[0, atom_idx].set(v_flat.reshape(x0.shape))
+            return products(scorer.args, x, v[None])[0, 0, atom_idx].reshape(-1)
+
+        return matvec, atom_idx
+
+    state = score_function.setup_for_pose_stack(one_pose)
 
     def energy_of_real(real_xyz: jax.Array) -> jax.Array:
-        full = slab.at[atom_idx].set(real_xyz)
-        return score_function(
-            pose_stack, state=state, coords_override=full[None]
-        ).sum()
+        c = slab.at[atom_idx].set(real_xyz)[None]
+        return score_function(one_pose, state=state, coords_override=c).sum()
 
     grad_e = jax.grad(energy_of_real)
 
@@ -138,7 +216,9 @@ def hvp(
 
 
 def soft_modes(
-    H: jax.Array, zero_tol: float = 1e-8, n_rigid: int = 6,
+    H: jax.Array,
+    zero_tol: float = 1e-8,
+    n_rigid: int = 6,
     k: Optional[int] = None,
 ) -> tuple[jax.Array, jax.Array]:
     """Low-frequency internal modes: the ones B-factors/entropy live on.
@@ -156,9 +236,8 @@ def soft_modes(
     These low-frequency collective motions are what elastic-network / NMA
     B-factor predictions are built from. ``1/λ`` weights them heavily, and
     they carry the loop/terminus flexibility signal. Contrast
-    :func:`stiff_modes`, which keeps the opposite (wrong) end. On 1ubq this
-    selection gives Cα B-factor r=+0.68 (softest-K=10: +0.71) vs the stiff
-    end's -0.23. ``eigvecs[:, j]`` is mode j (length 3M).
+    :func:`stiff_modes`, which keeps the opposite end.
+    ``eigvecs[:, j]`` is mode j (length 3M).
     """
     eigvals, eigvecs = jnp.linalg.eigh(H)  # ascending
     keep = eigvals > zero_tol
@@ -168,9 +247,7 @@ def soft_modes(
     return e, V
 
 
-def stiff_modes(
-    H: jax.Array, rel_cutoff: float = 1e-3
-) -> tuple[jax.Array, jax.Array]:
+def stiff_modes(H: jax.Array, rel_cutoff: float = 1e-3) -> tuple[jax.Array, jax.Array]:
     """Eigendecompose ``H`` and keep the stiff, high-frequency modes.
 
     Returns ``(eigvals, eigvecs)`` for modes with ``λ > rel_cutoff · λ_max``.
@@ -181,8 +258,8 @@ def stiff_modes(
 
     WARNING: this is the **wrong end for B-factors / fluctuations**. Those
     are dominated by the soft low-frequency modes (see :func:`soft_modes`),
-    which this discards. Kept for spectral diagnostics and as the explicit
-    contrast in the B-factor benchmark. ``eigvecs[:, k]`` is mode k (3M).
+    which this discards. It serves spectral diagnostics.
+    ``eigvecs[:, k]`` is mode k (3M).
     """
     eigvals, eigvecs = jnp.linalg.eigh(H)  # ascending
     cut = rel_cutoff * jnp.max(eigvals)
@@ -191,7 +268,9 @@ def stiff_modes(
 
 
 def bfactors(
-    H: jax.Array, temperature: float = 298.0, k: Optional[int] = None,
+    H: jax.Array,
+    temperature: float = 298.0,
+    k: Optional[int] = None,
 ) -> jax.Array:
     """Predict per-atom B-factors from the Hessian pseudo-inverse.
 
@@ -199,10 +278,7 @@ def bfactors(
     (:func:`soft_modes`); ``B_i = 8π²/3 · <Δr_i²>``. Returns ``[M]`` (Å²).
     The softest modes dominate: the large-amplitude collective motions that
     make loops and termini flexible. Pass ``k`` to use only the softest ``k``
-    modes (on 1ubq, k≈10 edges out all-modes: Cα r +0.71 vs +0.68).
-
-    Summing the *stiff* modes instead (the wrong end of the spectrum)
-    anticorrelates with the crystallographic values, r≈-0.23. See :func:`soft_modes`.
+    modes. See :func:`soft_modes`.
     """
     eigvals, eigvecs = soft_modes(H, k=k)
     kT = _KT_298 * (temperature / 298.0)

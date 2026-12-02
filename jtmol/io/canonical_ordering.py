@@ -18,60 +18,41 @@ each residue type it records:
 The module also exports two default-factory helpers used by the rest of
 the io pipeline:
 
-- :func:`default_canonical_ordering` returns the canonical ordering for
-  the standard 20 amino acids, built from the default chemical database.
+- :func:`default_canonical_ordering` returns the canonical ordering of
+  the default palette, built from the default chemical database.
 - :func:`default_packed_block_types` returns the matching
-  :class:`PackedBlockTypes` "palette" for the same 20 residues and
-  their N-/C-terminal variants (``:nterm``, ``:cterm``,
-  ``:cterm:nterm``). Including the termini variants in the default
+  :class:`PackedBlockTypes` "palette": the same residues and
+  their terminal variants (``:nterm``, ``:cterm``,
+  ``:cterm:nterm`` for the amino acids). Including the termini variants in the default
   palette lets ``pose_stack_from_canonical_form`` assign the
   appropriate variant to each chain's first / last residue (matching
   upstream tmol behaviour), which is necessary for correct fa_elec /
   hbond / LJ-LK scoring.
 
-We only support the 20 canonical amino acids (plus their termini
-variants) here; unknown residue types are returned with sentinel
+Residue types outside the ordering are returned with sentinel
 values when queried so callers can filter them out.
 """
 
 from __future__ import annotations
 
-from collections import OrderedDict
 from functools import lru_cache
-from typing import Any, Dict, List, Mapping, Optional, Tuple
+from typing import Any, Dict, Mapping, Optional, Tuple
 
 import attr
-import numpy as np
-
-
-# --------------------------------------------------------------------- #
-# Helpers                                                                #
-# --------------------------------------------------------------------- #
-
-
-class _OrderedSet:
-    """Minimal ordered-set helper used to preserve chem-db iteration order."""
-
-    __slots__ = ("_seen", "_ordered")
-
-    def __init__(self) -> None:
-        self._seen: set = set()
-        self._ordered: List[Any] = []
-
-    def add(self, value: Any) -> None:
-        if value in self._seen:
-            return
-        self._seen.add(value)
-        self._ordered.append(value)
-
-    @property
-    def values(self) -> List[Any]:
-        return list(self._ordered)
 
 
 # --------------------------------------------------------------------- #
 # CanonicalOrdering                                                      #
 # --------------------------------------------------------------------- #
+
+
+@attr.s(auto_attribs=True, frozen=True, slots=True)
+class PolymerConnectionIndices:
+    """The canonical atom index of each equivalence class's down and up
+    connection, -1 where the class has none."""
+
+    down_atom_for_co_restype: Tuple[int, ...]
+    up_atom_for_co_restype: Tuple[int, ...]
 
 
 @attr.s(auto_attribs=True, frozen=True, slots=True)
@@ -105,6 +86,7 @@ class CanonicalOrdering:
     restypes_ordered_atom_names: Mapping[str, Tuple[str, ...]]
     restypes_atom_index_mapping: Mapping[str, Mapping[str, int]]
     restypes_mainchain_atoms: Mapping[str, Optional[Tuple[str, ...]]]
+    polymer_conn_inds: Optional[PolymerConnectionIndices] = None
 
     # ---------------------------------------------------------------- #
     # Properties / lookups                                              #
@@ -145,9 +127,9 @@ class CanonicalOrdering:
         or PDBv3 atom names without needing an extra translation step.
         """
         # 1. Iterate chem-db residues, collecting a per-name3 ordered
-        #    set of atom names and a per-name3 alias-to-canonical map.
-        name3_order = _OrderedSet()
-        all_atoms: "OrderedDict[str, _OrderedSet]" = OrderedDict()
+        #    set of atom names (dict keys keep insertion order) and a
+        #    per-name3 alias-to-canonical map.
+        all_atoms: Dict[str, Dict[str, None]] = {}
         aliases: "Dict[str, Dict[str, str]]" = {}
         mainchain: "Dict[str, Optional[Tuple[str, ...]]]" = {}
 
@@ -155,11 +137,9 @@ class CanonicalOrdering:
             name3 = restype.name3
             io_equiv = getattr(restype, "io_equiv_class", name3)
 
-            name3_order.add(io_equiv)
-            if io_equiv not in all_atoms:
-                all_atoms[io_equiv] = _OrderedSet()
+            atom_names = all_atoms.setdefault(io_equiv, {})
             for atom in restype.atoms:
-                all_atoms[io_equiv].add(atom.name)
+                atom_names.setdefault(atom.name)
 
             if io_equiv not in aliases:
                 aliases[io_equiv] = {}
@@ -173,9 +153,7 @@ class CanonicalOrdering:
 
             if io_equiv not in mainchain:
                 mc = None
-                polymer = getattr(
-                    getattr(restype, "properties", None), "polymer", None
-                )
+                polymer = getattr(getattr(restype, "properties", None), "polymer", None)
                 if polymer is not None:
                     mc_atoms = getattr(polymer, "mainchain_atoms", None)
                     if mc_atoms:
@@ -184,7 +162,7 @@ class CanonicalOrdering:
 
         # 2. Freeze atom-name orderings and build atom-index maps.
         ordered_atom_names: Dict[str, Tuple[str, ...]] = {
-            name3: tuple(all_atoms[name3].values) for name3 in all_atoms
+            name3: tuple(names) for name3, names in all_atoms.items()
         }
         atom_index_mapping: Dict[str, Dict[str, int]] = {
             name3: {name: i for i, name in enumerate(names)}
@@ -198,16 +176,25 @@ class CanonicalOrdering:
                 if canon_idx is not None:
                     idx_map[alt] = canon_idx
 
-        max_n = max(
-            (len(v) for v in ordered_atom_names.values()), default=0
-        )
+        max_n = max((len(v) for v in ordered_atom_names.values()), default=0)
+
+        classes = tuple(all_atoms)
+        down, up = [-1] * len(classes), [-1] * len(classes)
+        for restype in chemdb.residues:
+            equiv = getattr(restype, "io_equiv_class", restype.name3)
+            atom_inds = atom_index_mapping[equiv]
+            for conn in getattr(restype, "connections", ()) or ():
+                target = {"down": down, "up": up}.get(conn.name)
+                if target is not None and conn.atom in atom_inds:
+                    target[classes.index(equiv)] = atom_inds[conn.atom]
 
         return cls(
             max_n_canonical_atoms=int(max_n),
-            restype_io_equiv_classes=tuple(name3_order.values),
+            restype_io_equiv_classes=classes,
             restypes_ordered_atom_names=ordered_atom_names,
             restypes_atom_index_mapping=atom_index_mapping,
             restypes_mainchain_atoms=mainchain,
+            polymer_conn_inds=PolymerConnectionIndices(tuple(down), tuple(up)),
         )
 
 
@@ -218,26 +205,27 @@ class CanonicalOrdering:
 
 @lru_cache(maxsize=1)
 def default_canonical_ordering() -> CanonicalOrdering:
-    """Return the :class:`CanonicalOrdering` for the default 20-AA palette.
+    """Return the :class:`CanonicalOrdering` of the default palette: the
+    residue classes of :func:`default_packed_block_types`.
 
-    Uses :func:`jtmol.chemical.patched_chemdb.default_patched_chemdb`.
+    Those are the 20 canonical amino acids, the DNA and RNA nucleotides, the
+    D-amino acids and AIB, read from
+    :func:`jtmol.chemical.patched_chemdb.default_patched_chemdb`.
     """
     # Imported lazily to avoid a cycle at module import time.
     from jtmol.chemical.patched_chemdb import default_patched_chemdb
-    from jtmol.chemical.constants import canonical_aa_3letter
 
     chemdb = default_patched_chemdb()
 
-    # Filter to just the 20 canonical AAs (the chem-db may contain
-    # extras like DNA bases, termini variants, etc.). We keep the
-    # palette order ALA, CYS, ASP, ... matching ``canonical_aa_3letter``.
-    canonical_set = set(canonical_aa_3letter)
+    # The classes keep the database's order, in which the canonical amino
+    # acids come first.
+    canonical_set = {bt.name3 for bt in default_packed_block_types().active_block_types}
     filtered_residues = tuple(
         r for r in chemdb.residues if getattr(r, "name3", None) in canonical_set
     )
 
-    # Reconstruct a minimal stand-in chem-db with just the residues we
-    # care about; ``from_chemdb`` only reads ``.residues``.
+    # A minimal stand-in chem-db with just the residues of the palette;
+    # ``from_chemdb`` only reads ``.residues``.
     class _MiniDb:
         __slots__ = ("residues",)
 
@@ -253,7 +241,8 @@ def default_packed_block_types() -> Any:
 
     This is exactly :func:`PackedBlockTypes.default` -- the 20 canonical
     amino acids **plus their N-/C-terminal variants**
-    (``:nterm``, ``:cterm``, ``:cterm:nterm``). The termini variants
+    (``:nterm``, ``:cterm``, ``:cterm:nterm``), then the DNA and RNA
+    nucleotides with their 5' and 3' variants. The termini variants
     differ from the base block types in atom count and charge state:
     the N-terminal NH3+ adds H1/H2/H3 and drops H, and the C-terminal
     COO- adds OXT. Including them in the default palette lets
@@ -266,199 +255,18 @@ def default_packed_block_types() -> Any:
     return PackedBlockTypes.default()
 
 
-# --------------------------------------------------------------------- #
-# canonical_form_from_pdb                                                #
-# --------------------------------------------------------------------- #
+@lru_cache(maxsize=1)
+def full_canonical_ordering() -> CanonicalOrdering:
+    """The :class:`CanonicalOrdering` of every residue class in the default
+    database, metal ions and clusters included."""
+    from jtmol.chemical.patched_chemdb import default_patched_chemdb
 
-
-def canonical_form_from_pdb(
-    pdb_text_or_path: Any,
-    canonical_ordering: Optional[CanonicalOrdering] = None,
-    missing_density_distance_threshold: float = 2.4,
-) -> Dict[str, Any]:
-    """Parse a PDB and convert it to a canonical-form dictionary.
-
-    The returned dict has the arrays the rest of the io pipeline
-    consumes:
-
-    - ``coords``          ``float32[1, max_n_blocks, max_n_ats_per_block, 3]``
-      with ``NaN`` in entries for atoms that are not present.
-    - ``atom_is_present`` ``bool[1, max_n_blocks, max_n_ats_per_block]``.
-    - ``chain_id``        ``int32[1, max_n_blocks]`` -- 0-based chain idx.
-    - ``res_num``         ``int32[1, max_n_blocks]`` -- author residue idx.
-    - ``res_name``        ``object[1, max_n_blocks]`` -- 3-letter names.
-    - ``res_types``       ``int32[1, max_n_blocks]`` -- canonical AA
-      index; ``-1`` for unknown 3-letter codes.
-    - ``chain_labels``    ``object[1, max_n_blocks]`` -- author chain id.
-    - ``res_ins_codes``   ``object[1, max_n_blocks]`` -- insertion code.
-    - ``atom_occupancy``  ``float32[1, max_n_blocks, max_n_ats_per_block]``
-    - ``atom_b_factor``   ``float32[1, max_n_blocks, max_n_ats_per_block]``
-
-    Unsupported residue names (anything outside the canonical 20-AA
-    palette of the supplied ordering) are skipped with a warning.
-    """
-    # Imports deferred to avoid touching the rest of the pipeline at
-    # module-load time.
-    import logging
-
-    from jtmol.io.pdb_parsing import parse_pdb
-
-    logger = logging.getLogger(__name__)
-
-    if canonical_ordering is None:
-        canonical_ordering = default_canonical_ordering()
-
-    records = parse_pdb(pdb_text_or_path)
-    atom_names = records["atom_name"]
-    res_names = records["res_name"]
-    chain_ids_raw = records["chain_id"]
-    res_nums_raw = records["res_num"]
-    insert_raw = records["insert"]
-    coords_raw = records["coords"]
-    occupancy_raw = records["occupancy"]
-    b_factor_raw = records["b_factor"]
-    record_name = records.get("record_name", np.asarray(["ATOM"] * len(atom_names), dtype=object))
-    alt_loc_raw = records.get("alt_loc", np.asarray([""] * len(atom_names), dtype=object))
-
-    n_records = len(atom_names)
-
-    # -------- Index distinct residues and chains -------------------- #
-    unique_residues: "OrderedDict[Tuple[str, int, str], int]" = OrderedDict()
-    unique_chains: "OrderedDict[str, int]" = OrderedDict()
-
-    # Per-atom: which residue row / chain slot it belongs to.
-    res_ind_per_atom = np.full(n_records, -1, dtype=np.int32)
-    keep_atom = np.zeros(n_records, dtype=bool)
-
-    skipped_residue_names: Dict[str, int] = {}
-
-    for i in range(n_records):
-        rec = str(record_name[i]).strip() if record_name is not None else "ATOM"
-        if rec not in ("ATOM", ""):
-            # Skip HETATM and any other record types.
-            rn = str(res_names[i])
-            skipped_residue_names[rn] = skipped_residue_names.get(rn, 0) + 1
-            continue
-        alt = str(alt_loc_raw[i]).strip() if alt_loc_raw is not None else ""
-        # Keep only the primary alt-loc: blank, "A", or "1".
-        if alt not in ("", "A", "1"):
-            continue
-        resn = str(res_names[i]).strip()
-        if canonical_ordering.restype_index(resn) < 0:
-            skipped_residue_names[resn] = skipped_residue_names.get(resn, 0) + 1
-            continue
-
-        chain_key = str(chain_ids_raw[i])
-        insert_key = str(insert_raw[i]) if insert_raw is not None else ""
-        res_key = (chain_key, int(res_nums_raw[i]), insert_key)
-
-        if chain_key not in unique_chains:
-            unique_chains[chain_key] = len(unique_chains)
-        if res_key not in unique_residues:
-            unique_residues[res_key] = len(unique_residues)
-        res_ind_per_atom[i] = unique_residues[res_key]
-        keep_atom[i] = True
-
-    if skipped_residue_names:
-        # One warning for all skipped residue names, not per atom.
-        logger.warning(
-            "canonical_form_from_pdb: skipping %d non-canonical residues: %s",
-            sum(skipped_residue_names.values()),
-            sorted(skipped_residue_names.keys()),
-        )
-
-    n_res = len(unique_residues)
-    max_n_atoms = max(1, canonical_ordering.max_n_canonical_atoms)
-
-    # -------- Allocate canonical-form arrays ------------------------ #
-    coords = np.full((1, n_res, max_n_atoms, 3), np.nan, dtype=np.float32)
-    atom_present = np.zeros((1, n_res, max_n_atoms), dtype=bool)
-    chain_id = np.full((1, n_res), -1, dtype=np.int32)
-    res_types = np.full((1, n_res), -1, dtype=np.int32)
-    res_num_arr = np.zeros((1, n_res), dtype=np.int32)
-    res_name_arr = np.empty((1, n_res), dtype=object)
-    chain_labels = np.empty((1, n_res), dtype=object)
-    res_ins_codes = np.empty((1, n_res), dtype=object)
-    occupancy_arr = np.ones((1, n_res, max_n_atoms), dtype=np.float32)
-    b_factor_arr = np.zeros((1, n_res, max_n_atoms), dtype=np.float32)
-
-    # Initialise object arrays so NumPy doesn't leave them as None.
-    res_name_arr.fill("")
-    chain_labels.fill("")
-    res_ins_codes.fill("")
-
-    # Fill in per-residue metadata first, using the first atom seen for
-    # each residue as the source of truth.
-    residue_initialised = np.zeros(n_res, dtype=bool)
-    for i in range(n_records):
-        if not keep_atom[i]:
-            continue
-        r = int(res_ind_per_atom[i])
-        if residue_initialised[r]:
-            continue
-        resn = str(res_names[i]).strip()
-        chain_key = str(chain_ids_raw[i])
-        res_types[0, r] = canonical_ordering.restype_index(resn)
-        chain_id[0, r] = unique_chains[chain_key]
-        res_num_arr[0, r] = int(res_nums_raw[i])
-        res_name_arr[0, r] = resn
-        chain_labels[0, r] = chain_key
-        res_ins_codes[0, r] = (
-            str(insert_raw[i]) if insert_raw is not None else ""
-        )
-        residue_initialised[r] = True
-
-    # Now splat atoms into their canonical slots.
-    for i in range(n_records):
-        if not keep_atom[i]:
-            continue
-        r = int(res_ind_per_atom[i])
-        resn = str(res_names[i]).strip()
-        atom_name = str(atom_names[i]).strip()
-        aind = canonical_ordering.atom_index(resn, atom_name)
-        if aind < 0:
-            # Unknown atom for this residue type -- silently skip.
-            # (Matches upstream behaviour.)
-            continue
-        coords[0, r, aind, 0] = coords_raw[i, 0]
-        coords[0, r, aind, 1] = coords_raw[i, 1]
-        coords[0, r, aind, 2] = coords_raw[i, 2]
-        atom_present[0, r, aind] = True
-        occupancy_arr[0, r, aind] = float(occupancy_raw[i])
-        b_factor_arr[0, r, aind] = float(b_factor_raw[i])
-
-    # Note: missing-density chain-break detection is intentionally NOT
-    # done here. Upstream tmol's biotite loader has a corresponding
-    # ``missing_density_distance_threshold`` knob, but it uses min-atom
-    # distance which on PDBs like 3plc (HA of THR26 sits 2.26 A from O
-    # of ASP35 across an 8-residue gap) falls below the default 2.4 A
-    # threshold and so does NOT fire. Upstream therefore treats the
-    # two residues bracketing a missing-density gap as a "connected"
-    # peptide-bond pair, even though the bond is physically nonsense.
-    # The resulting rama / omega / cart-torsion contributions are
-    # mathematically wrong but match the upstream live torch numbers
-    # we are doing parity against. See
-    # ``jtmol.pose.pose_stack_builder.from_block_types_and_coords``
-    # for the matching peptide-bond wiring rule.
-    _ = missing_density_distance_threshold  # accepted for forward-compat
-
-    return {
-        "coords": coords,
-        "atom_is_present": atom_present,
-        "chain_id": chain_id,
-        "res_types": res_types,
-        "res_num": res_num_arr,
-        "res_name": res_name_arr,
-        "chain_labels": chain_labels,
-        "res_ins_codes": res_ins_codes,
-        "atom_occupancy": occupancy_arr,
-        "atom_b_factor": b_factor_arr,
-    }
+    return CanonicalOrdering.from_chemdb(default_patched_chemdb())
 
 
 __all__ = [
     "CanonicalOrdering",
     "default_canonical_ordering",
+    "full_canonical_ordering",
     "default_packed_block_types",
-    "canonical_form_from_pdb",
 ]

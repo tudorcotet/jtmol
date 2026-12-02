@@ -1,302 +1,309 @@
 # jtmol
 
-A pure-JAX port of [tmol](https://github.com/uw-ipd/tmol), the
-GPU-accelerated reimplementation of Rosetta's `beta_nov2016_cart`
-energy function from the Baker Lab. Upstream is PyTorch with
-hand-written C++/CUDA kernels; jtmol replaces both with `jit`, `vmap`,
-`lax.scan`, and `jax.grad` over pure Python.
+Rosetta's `beta_nov2016_cart` energy function in pure JAX, ported from
+[tmol](https://github.com/RosettaCommons/tmol).
 
-The port makes Rosetta scoring composable with the rest of the JAX ML
-stack (AlphaFold, ESM, Boltz, etc.) so Rosetta energies can act as a
-differentiable loss in protein design loops without the autograd-boundary
-friction of going through torch.
+tmol implements the energy function in PyTorch with hand-written C++ and CUDA
+kernels. jtmol rewrites it as JAX functions, with no compiled extensions, so
+the energy can be differentiated, batched and composed like any other JAX
+code: `jax.grad` works through all of it, `vmap` batches it, and it can sit in
+the same computation as a JAX structure model. The dense score function also
+takes forward mode (`jax.jvp`) and second derivatives. The neighbour-list
+scorer takes reverse mode, Hessian-vector products and `jax.hessian`, but
+not `jax.jvp`.
 
-The package imports as `jtmol`; the upstream package it ports is `tmol`.
-
-```python
-import jtmol
-
-ps   = jtmol.pose_stack_from_pdb("1ubq.pdb")
-sfxn = jtmol.beta2016_score_function()
-
-E    = sfxn(ps)                              # [n_poses]
-ps_m = jtmol.run_cart_min(ps, sfxn)       # L-BFGS Cartesian minimize
-g    = jax.grad(lambda c: sfxn(ps.replace(coords=c)).sum())(ps.coords)
-```
+jtmol reproduces tmol v1.0.0 term by term: proteins, DNA and RNA, metal ions
+and clusters, D-amino acids and deprotonated residues, modified residues,
+ligands and glycans, with a packer that repacks and designs, the minimizers
+and FastRelax. Once compiled, it scores, minimizes and packs faster than
+tmol 1.0.0 in its fastest mode, on a GPU and on a CPU. On a Mac, where tmol
+sends its heaviest work to the GPU through Metal and JAX has only the CPU,
+tmol stays ahead only on minimizing many conformations at once. tmol has no
+compile step, so on a GPU host a new process gets its first result two to
+five times sooner than with jtmol, unless jtmol's compile cache holds the
+programs from an earlier run. [`docs/PORT_NOTES.md`](docs/PORT_NOTES.md)
+compares the two and says when to use which.
 
 ## Install
 
-With [uv](https://docs.astral.sh/uv/) (recommended):
+jtmol needs Python 3.11 or later and JAX 0.10.2 or later.
 
 ```bash
 git clone https://github.com/tudorcotet/jtmol
 cd jtmol
-uv pip install -e .
+uv pip install -e .          # or: pip install -e .
 ```
 
-Or pip:
+On a GPU, install the matching JAX build first, for example
+`pip install "jax[cuda12]"`. Preparing ligands and modified residues needs
+RDKit and Open Babel: `uv pip install -e '.[ligand]'`.
 
-```bash
-pip install -e .
+## Quick start
+
+Run this from the repository root. It scores the bundled ubiquitin structure
+and takes the gradient with respect to its coordinates.
+
+```python
+import jtmol
+
+pose = jtmol.pose_stack_from_pdb("jtmol/tests/data/1ubq.pdb")
+scorer = jtmol.fast_scorer(pose)
+
+energy, grad = scorer.value_and_grad(pose.coords)
+print(float(energy))    # 254.55
+print(grad.shape)       # (1, 1231, 3)
 ```
 
-Requires Python ≥ 3.10 and JAX ≥ 0.4.30. PyTorch is not needed at
-runtime, only optionally for regenerating binary scoring tables via
-`scripts/convert_binary_tables.py`.
+The first scorer in a process loads the parameter database and builds the
+library tables, and the first call for a structure size compiles. Both are
+paid once. The scorer pads its arrays to sizes on a grid that follows from
+the atom count, so a second structure of similar size reuses the compiled
+code and needs only its own setup, a fraction of a second for a protein of
+this size. A warm call for the energy and gradient of 1UBQ takes about 0.35 ms
+on an NVIDIA A100 and 6 ms on 16 CPU cores.
+`jtmol.fast_scorer(pose, exact_shapes=True)` leaves the padding out, at the
+price of compiling for that structure alone.
 
-For protein-ligand support (loading complexes with small-molecule
-ligands), install the optional `ligand` extra, which pulls in RDKit:
+Building a scorer, or importing the hydrogen-bond term, turns on
+`jax_enable_x64` for the whole process, because the hydrogen-bond polynomials
+need float64. From then on, JAX arrays created without an explicit dtype in
+the same process are float64, so code that shares the process with jtmol and
+expects float32 should pass the dtype.
 
-```bash
-uv pip install -e '.[ligand]'
+## Usage
+
+### Two ways to score
+
+`jtmol.fast_scorer(pose)` evaluates the pair terms on a neighbour list. It is
+the fast path, and it is exact as long as no atom has moved more than 0.5 Å
+from the coordinates it was built with. `scorer.is_stale(coords)` tells you
+when that happens, and `scorer.rebuild(coords)` returns a scorer with a fresh
+list that reuses the compiled code.
+
+`jtmol.beta2016_score_function()` returns a `ScoreFunction` that evaluates
+every atom pair. On ubiquitin it is more than 20 times slower for energy and
+gradient on a laptop CPU, and it stays exact however far the atoms move.
+
+```python
+sfxn = jtmol.beta2016_score_function()
+
+total = sfxn(pose)                           # [n_poses]
+by_term = sfxn.score_by_term(pose)           # {ScoreType: [n_poses]}, weighted
+score = sfxn.jitted(pose)                    # compiled coords -> [n_poses]
+value_and_grad = sfxn.jitted_value_and_grad(pose)
 ```
 
-See [Protein-ligand status](#protein-ligand-status) for what this
-currently covers.
+Calling `sfxn(pose)` directly runs uncompiled and is slow. Use `jitted` or
+`jitted_value_and_grad` for anything you call more than once.
 
-## Performance
-
-jtmol evaluates the full `beta_nov2016_cart` (22 channels) as a single
-fused computation over a batch of poses. Each large pair term (LJLK,
-elec, lk_ball) runs on its own O(N·k_max) cell list rather than a dense
-O(N²) tensor; `jtmol.nonbonded.fast` provides a parity-exact fast engine
-for batched scoring (`jtmol/tests/test_nonbonded_fast.py` gates it against
-the dense path in float64).
-
-The table below compares that engine to upstream tmol on the full 22-term
-`beta2016` score, in three batched regimes. **Value+grad** is the gradient
-of the summed energy w.r.t. coordinates — what an optimizer or a
-differentiable design loop needs. Ratios are `tmol / jtmol`, so **> 1 means
-jtmol is faster**. A100-80GB, float32, warm ABBA-interleaved timing:
-
-| regime | what it is | forward | value+grad |
-|---|---|---:|---:|
-| **S1** | one structure, K=1 (single-pose latency) | 2.6× | 1.7× |
-| **S2** | one topology, K=128 conformations (ensemble / relax) | 2.1× | 1.1× |
-| **S3** | 128 distinct structures (heterogeneous batch) | ~0.7× | 1.1× |
-
-Notes, in the interest of accuracy: jtmol scores on a neighbor list built
-once per batch (amortized across conformations), so these ratios reflect
-batched/repeated scoring, not a per-call kernel comparison. S1/S2 are
-verified equal to upstream per channel on the same coordinates; S3 compares
-equal-sized workloads on each backend's own representation (the two loaders
-place hydrogens slightly differently), and jtmol's forward on the
-heterogeneous batch is slower than tmol's streaming kernels. Every jtmol
-optimization is bit-exact against the dense substrate.
-
-Reproduce with:
-
-```bash
-python benchmarks/bench_fast_vs_tmol.py --pdb-dir /path/to/distinct/pdbs
-```
-
-(S1/S2 use the bundled 1UBQ; S3 needs a directory of distinct structures,
-e.g. the panel in `benchmarks/upstream_exact_panel_v2.json`. Requires a
-CUDA GPU with `jax[cuda12]` and the tmol wheel.)
-
-## Parity
-
-> **Parity scope.** beta2016 has 22 active weighted channels. Exact
-> parity holds on the cases documented below; it is not claimed in
-> general. Known limitations: jtmol does not carry typed bond order,
-> ringness, or connection bond types; its default chemical YAML is not
-> byte-identical to upstream; and 29 of 128 cross-checked structures
-> reconstruct native coordinates outside a 1e-4 Å tolerance.
-
-On 1ubq, forward energies match upstream's per-term goldens across all
-20 score channels of `beta_nov2016_cart`, and `jax.grad` matches
-central finite-difference of upstream's own forward to ~1e-9 in
-float64.
-
-**Multi-chain complexes are in parity.** 1CGI / 1PRG / 7OPB split into
-their chains at the correct residue indices, `inter_residue_connections`
-opens at each break, and the count-pair machinery treats the chains as
-disconnected. All interface (cross-chain pairwise) channels
-(`fa_ljatr/ljrep/lk`, `fa_elec`, `hbond`, `lk_ball*`) match upstream to
-~1e-4. See [`docs/MULTI_CHAIN_PARITY.md`](docs/MULTI_CHAIN_PARITY.md).
-
-The remaining per-term divergences originate upstream, not in the port:
-
-- `cart_lengths` / `cart_angles`: jtmol matches upstream's YAML goldens
-  exactly (+37.76 / +183.57 on 1ubq); the pinned `v0.1.22` wheel has a
-  PBT-cache bug that makes it emit 0 (fixed in upstream master by #383).
-- Cubic-Hermite kink-term gradients (`omega`, `cart_torsions`,
-  `dunbrack_rotdev`, …) carry a float32-internal-adjoint floor inside
-  upstream's compiled kernels, unpatchable from jtmol.
-
-`dunbrack` rotamer scoring uses the same bicubic B-spline interpolation
-as upstream (rotamer −log P, chi means, chi sigmas all evaluated through
-`_bicubic_bspline_interpolate` over bspline-prefiltered tables). The one
-residual is a per-PDB edge case: on 3plc, two residues bracketing a
-missing-density gap (THR-26 / ASP-35) get synthesized phi/psi that land
-in the grid interior, where jtmol's faithful-port value diverges from a
-stale/inconsistent upstream golden (`docs/UPSTREAM_BUGS.md` #6,
-root-caused upstream-side, one PDB).
-Full per-term table and bug catalogue:
-[`docs/PARITY.md`](docs/PARITY.md), [`docs/UPSTREAM_BUGS.md`](docs/UPSTREAM_BUGS.md).
-
-One channel worth flagging: upstream's hand-written CUDA adjoint for
-`lk_bridge_uncpl` disagrees with finite-difference of its own forward
-at sp2 backbone-O acceptors, by up to 0.16 kcal/mol/Å on the carbonyl
-O atoms of GLN-1 and GLN-61 on 1ubq. jtmol's `jax.grad` matches FD to
-1e-9 there. Reproducer and analysis in
-[`docs/UPSTREAM_BUG_LK_BRIDGE_UNCPL.md`](docs/UPSTREAM_BUG_LK_BRIDGE_UNCPL.md).
-
-It is one of six upstream bugs catalogued by the port. The full list is
-in [`docs/UPSTREAM_BUGS.md`](docs/UPSTREAM_BUGS.md)
-with reproducers and workarounds; each one drives a category of
-"expected mismatch" cell in the parity table in
-[`docs/PARITY.md`](docs/PARITY.md).
-
-## What's in the package
-
-| Module | What it does |
-|---|---|
-| `jtmol.pose` | `Pose`, `PoseStack`, `PackedBlockTypes` as JAX pytrees |
-| `jtmol.chemical` | `ChemicalDatabase` port; typed bond/ring/connection metadata is not yet in exact upstream parity |
-| `jtmol.kinematics` | `KinForest` + `forward_kin` / `inverse_kin` via `lax.scan` |
-| `jtmol.score` | The 22 active weighted channels of current upstream `beta2016.sfxn` |
-| `jtmol.optimization` | L-BFGS, Cartesian and kinematic |
-| `jtmol.pack` | Rotamer packer (Metropolis-MC over jitted score) |
-| `jtmol.relax` | FastRelax |
-| `jtmol.io` | PDB read/write, canonical ordering, biotite + ligand pose construction |
-| `jtmol.ligand` | Ligand params: parse `.tmol`, build one from a MOL2 or SMILES (optional `ligand` extra) |
-
-## Protein-ligand status
-
-jtmol loads a protein-ligand complex, places the ligand in the
-`PoseStack`, scores it across the main pairwise channels, and builds the
-ligand params file itself from a MOL2 or a SMILES string. Verified on the
-cdk2 complex (280 residues): the ligand block is constructed with its 28
-atoms at crystal coordinates, and protein-only parity is unchanged (the
-panel snapshot passes).
-
-What works:
-
-- **Pose construction**: `pose_stack_from_biotite(atoms,
-  ligand_params_files=[...])` builds a `PoseStack` containing the ligand
-  residue.
-- **MOL2 or SMILES to scoreable params**:
-  `jtmol.ligand.mol2_to_params("lig.mol2", "out.tmol", "LG1")` and
-  `smiles_to_params(smiles, "out.tmol", "LG1")` type the atoms, build the
-  ICOOR tree, compute MMFF94 charges, and write a `.tmol` that pose
-  construction consumes directly. The MOL2 output is score-identical to
-  the shipped cdk2 params on the real complex: every structural, LJ, LK,
-  hbond, and gen-bonded term is byte-identical, and `fa_elec` differs by
-  2e-4 from charge rounding. The ICOOR tree round-trips through jtmol's
-  own coordinate builder. Needs the optional `ligand` extra (RDKit).
-- **LJ / LK**: generic-potential ligand atom types (`CR`, `Nim`, `ClR`)
-  carry parameters in `chemical.yaml` and `ljlk.yaml`; all 28 cdk2 ligand
-  atoms resolve to real LJ/LK params and contribute.
-- **Electrostatics**: per-atom partial charges flow into `fa_elec`. The
-  cdk2 ligand contributes about −4 kcal; protein elec is unchanged.
-- **Hydrogen bonds**: the generic hbond block is ported and ligand N/O
-  atoms participate. The cdk2 ligand contributes about −2.6 kcal; protein
-  hbond is unchanged.
-- **Atom typing**: `assign_atom_types_from_mol2(path)` assigns Rosetta
-  generic-potential atom types (a faithful RDKit port of upstream's
-  `atom_typing.py`), verified 28/28 on `cdk2.lig.mol2`.
-
-The param builder is breadth-checked on ten diverse ligands (fused
-aromatics, a twelve-membered macrocycle, halogens, sulfur, guanidinium,
-phosphate): all type, carry real MMFF94 charges, and produce
-rebuild-valid ICOOR trees.
-
-Not done yet, each scoped and none silently approximated:
-
-- **CIF perception and rotatable-bond DOFs**: the MOL2 and SMILES paths
-  cover the common case. Reading a coordinate-only ligand (bond
-  perception from geometry) and emitting chi-topology for flexible
-  ligands are deferred. Chi-topology also needs a torsional-DOF consumer,
-  which jtmol does not have yet.
-- **Per-complex numerical parity of elec/hbond**: the MOL2 params are
-  score-identical to the shipped cdk2 reference, but elec/hbond magnitudes
-  on other complexes are sanity-checked, not golden-matched (no upstream
-  golden is bundled). LJ/LK and atom typing are parity-checked.
-
-## A few common recipes
-
-### Score and minimize
+### Many conformations of one structure
 
 ```python
 import jax
-import jtmol
 
-ps   = jtmol.pose_stack_from_pdb("1ubq.pdb")
-sfxn = jtmol.beta2016_score_function()
+keys = jax.random.split(jax.random.PRNGKey(0), 64)
+coords = jax.numpy.concatenate(
+    [pose.coords + 0.05 * jax.random.normal(k, pose.coords.shape) for k in keys]
+)                                             # [64, 1231, 3]
 
-E    = sfxn(ps)
-ps_m = jtmol.run_cart_min(ps, sfxn)
-jtmol.write_pose_stack_pdb(ps_m, "out.pdb")
+scorer = jtmol.fast_scorer(pose, coords)
+energies = scorer(coords)                     # [64]
 ```
 
-### Gradients w.r.t. atomic coordinates
+### Several structures in one batch
 
 ```python
-state = sfxn.setup_for_pose_stack(ps)
+poses = [jtmol.pose_stack_from_pdb(p) for p in ("a.pdb", "b.pdb")]
 
-def energy(coords):
-    return sfxn(ps, state=state, coords_override=coords).sum()
-
-grad_fn = jax.jit(jax.grad(energy))
-g       = grad_fn(ps.coords)                  # ∂E/∂xyz
+scorer = jtmol.batch_scorer(poses)
+energies = scorer()                           # [2], numpy
+energies, grads = scorer.value_and_grad()     # grads[i] is [n_atoms_i, 3]
 ```
 
-Going through `state` and `coords_override` lets you keep the
-expensive setup (neighbor-list build, count-pair table, etc.) outside
-the trace, so the jitted gradient call is just the energy math.
+`batch_scorer` is `fast_scorer` for many different structures. It lays the
+lists of all of them end to end, as the lists of one large set of atoms, and
+scores them in one compiled call, or in several of equal shapes beyond
+`max_atoms` padded atoms. The lengths of the lists are rounded to a grid, so
+a loop that scores a new batch every round reuses the compiled code however
+the sizes are mixed. Each result equals `fast_scorer` on that structure alone
+to floating-point reduction order. The scorer evaluates the coordinates the
+poses were built with and no others.
 
-### vmap over a batch of conformations
+`PoseStackBuilder.from_poses` pads structures into one stack for the dense
+`ScoreFunction`, `energies = sfxn(stack)`. It also stacks structures whose
+residue types differ, such as a protein and a structure with a metal site.
+
+### Energies per residue pair
 
 ```python
-batch_coords = jnp.stack([
-    ps.coords + 0.05 * jax.random.normal(k, ps.coords.shape)
-    for k in jax.random.split(jax.random.PRNGKey(0), 64)
-])
-
-batched_E = jax.jit(jax.vmap(energy))
-Es        = batched_E(batch_coords)           # [64]
+pairs = sfxn.render_block_pair_scoring_module(pose)
+by_pair = pairs(pose.coords)                  # [n_poses, n_blocks, n_blocks]
 ```
 
-Upstream needs a Python loop over the batch dimension; jtmol compiles
-the whole batch into one XLA kernel.
+Each pair of residues is stored once, at `[lower block, upper block]`, and
+the energy inside a residue is on the diagonal.
 
-## Documentation map
+### Minimize
 
-| File | Topic |
+```python
+minimized = jtmol.run_cart_min(pose, sfxn)
+jtmol.write_pose_stack_pdb(minimized, "out.pdb")
+```
+
+A pose stack is minimized on neighbour lists, in one compiled program that
+holds the energy, its gradient and the whole L-BFGS iteration. The list is
+checked at every point the optimizer evaluates. An evaluation that has outrun
+it is thrown away, the list is built again at that point and the evaluation
+is repeated, so each energy the optimizer uses is the dense one. A hundred
+L-BFGS iterations on 1UBQ take 0.07 s on an NVIDIA A100 and 1.0 s on 16 CPU
+cores, where tmol takes 0.23 s and 2.95 s and the dense score function
+minutes.
+Conformations of one topology share a list, different structures in a stack
+have one each, and every pose keeps its own L-BFGS history and convergence
+test. `fast=False` uses the dense score function, as do score functions with
+`soft_core_rep` or `soft_rep`. `run_kin_min` takes the same argument.
+
+### Second derivatives
+
+```python
+from jtmol.analysis import hvp
+
+matvec, atom_idx = hvp(sfxn, pose)            # v -> H @ v, never forms H
+```
+
+`jtmol.analysis` also has `energy_hessian`, `soft_modes`, `bfactors` and
+`vibrational_entropy`. `hvp` and `energy_hessian` evaluate the pair terms on a
+neighbour list built at the pose's coordinates, so one product costs O(N),
+and they compile once for structures of similar size.
+`neighbor_list=False` differentiates the dense score function instead.
+
+## Performance
+
+Once compiled, jtmol is faster than tmol 1.0.0 at scoring, minimizing and
+packing on an NVIDIA GPU and on a server CPU. The tables compare it with tmol
+in its fastest mode: on a GPU that is
+`render_whole_pose_scoring_module(..., cuda_graph=True)`, which replays a
+captured CUDA graph, or tmol's eager mode where that was faster.
+
+Milliseconds per call on an NVIDIA A100, default score function, compilation
+excluded, results left on the device:
+
+| Workload | jtmol energy | tmol energy | jtmol energy + gradient | tmol energy + gradient |
+|---|---:|---:|---:|---:|
+| One structure (1UBQ, 1,231 atoms) | 0.31 | 0.29 | 0.35 | 0.45 |
+| 128 conformations of 1UBQ | 0.78 | 2.94 | 2.09 | 4.58 |
+| 4 different structures in one batch | 0.32 | 0.34 | 0.53 | 0.80 |
+| 64 different structures of about 95 residues | 0.62 | 2.02 | 1.34 | 3.20 |
+| 512 different structures of about 95 residues | 2.30 | 16.0 | 7.44 | 22.8 |
+| 512 different structures of 54 to 370 residues | 3.20 | 27.1 | 11.1 | 41.5 |
+
+On one structure, or four, the energy alone is level: JAX spends about 0.1 ms
+dispatching any compiled call. Timings vary by up to 30% between GPU hosts
+with the same card.
+
+Other tasks on 1UBQ, in seconds, each from a new minimizer or packer call:
+
+| Task | jtmol | tmol |
+|---|---:|---:|
+| 100 L-BFGS iterations, A100 | 0.072 | 0.232 |
+| 100 L-BFGS iterations, 128 noisy copies in one stack, A100 | 0.60 | 1.19 |
+| 100 L-BFGS iterations, 16 CPU cores | 1.01 | 2.95 |
+| `pack_rotamers`, repack, A100 | 0.087 | 0.119 |
+| `pack_rotamers`, design at every fourth residue, A100 | 0.53 | 1.26 |
+| `pack_rotamers`, repack, 16 CPU cores | 0.29 | 0.43 |
+| `pack_rotamers`, design at every fourth residue, 16 CPU cores | 5.25 | 10.39 |
+
+On a CPU, with both pinned to the same 16 cores, jtmol scores one structure
+in 2.8 ms (6.3 ms with the gradient), where tmol takes 7.9 ms (16.0 ms), and
+64 structures of mixed sizes in 29 ms (72 ms), where tmol takes 162 ms
+(329 ms).
+
+On an Apple M5 Pro laptop, JAX runs on the CPU only, while tmol by default
+sends its pair terms, the packer's interaction graph and the annealing to the
+GPU through Metal. There jtmol scores 1UBQ in 0.70 ms (2.27 ms with the
+gradient) against tmol's 1.33 ms (3.33 ms), four different structures in
+1.62 ms (5.48 ms) against 5.84 ms (12.4 ms), and 16 conformations of 1UBQ in
+4.40 ms (8.77 ms) against 4.65 ms (11.9 ms). It also repacks 1UBQ in 0.14 s
+against 0.19 s, and tmol is ahead only on minimizing those 16 conformations
+at once, 2.7 s against 3.7 s.
+
+jtmol compiles on the first call for each array shape, and tmol has no compile
+step, so a new process reaches its first result sooner with tmol. Seconds of a
+whole new process on an A100, from `import` to the result:
+
+| Workflow | tmol | jtmol | jtmol, compile cache filled |
+|---|---:|---:|---:|
+| 1UBQ: energy, then gradient | 17.2 | 34.5 | 5.4 |
+| 16 structures of mixed sizes: energy, then gradient | 18.2 | 61.6 | 17.9 |
+| `run_cart_min`, 1UBQ | 15.9 | 42.9 | 8.6 |
+| `run_cart_min`, 16 poses | 16.8 | 80.7 | 12.8 |
+| `pack_rotamers`, 1UBQ | 15.8 | 50.8 | 14.9 |
+
+`jtmol.enable_compile_cache()`, or `JTMOL_COMPILE_CACHE=<dir>` in the
+environment, keeps the compiled functions, the traces of the large ones and
+the parsed parameter database in a directory (`~/.cache/jtmol` by default),
+which gives the last column. It is off by default, because it also keeps the
+functions the caller compiles, and the directory must be private to one user
+because reading it runs code.
+
+[`docs/PORT_NOTES.md`](docs/PORT_NOTES.md#speed) has the full tables, memory,
+setup times, and what the cache does not cover. Reproduce the scoring tables
+with `benchmarks/bench_fast_vs_tmol.py` and `benchmarks/bench_batch_vs_tmol.py`,
+whose docstrings have the commands.
+
+## Parity with tmol 1.0.0
+
+On identical coordinates the largest gap between a term of the default score
+function in jtmol and in tmol 1.0.0 is 0.0001 on 1UBQ, 1QYS, 3PLC, 1R21 and
+the complex 1CGI. Structures with DNA and RNA, metal ions and clusters,
+D-amino acids and deprotonated residues build the same residue types as in
+tmol, and their terms agree within 4e-4. Prepared ligands, modified residues
+and glycans take tmol's atom types, charges and connections, and their terms
+agree within 1e-3 apart from the cases [`docs/LIGANDS.md`](docs/LIGANDS.md)
+lists. The packer builds tmol's rotamers and rotamer energies, and
+`pose_stack_from_file` places tmol's hydrogens. The tests hold tmol's
+energies, gradients and energies per pair of residues for small structures of
+each kind. The tables are in [`docs/PARITY.md`](docs/PARITY.md).
+
+## Package layout
+
+| Module | Contents |
 |---|---|
-| [`docs/PARITY.md`](docs/PARITY.md) | Term-by-term parity table vs upstream tmol |
-| [`docs/MULTI_PDB_PARITY.md`](docs/MULTI_PDB_PARITY.md) | Single-chain multi-PDB cross-check |
-| [`docs/MULTI_CHAIN_PARITY.md`](docs/MULTI_CHAIN_PARITY.md) | Multi-chain / interface PDBs |
-| [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) | Package layout and pytree design |
-| [`docs/PHYSICS.md`](docs/PHYSICS.md) | The 20 energy channels, in one page |
-| [`docs/WHY_JAX.md`](docs/WHY_JAX.md) | Rationale for the JAX rewrite |
-| [`docs/PORT_NOTES.md`](docs/PORT_NOTES.md) | Gaps and behavioural differences vs upstream |
-| [`docs/UPSTREAM_BUGS.md`](docs/UPSTREAM_BUGS.md) | Catalogue of upstream tmol bugs surfaced by the port (6 distinct issues + 1 divergence, each with a reproducer) |
-| [`docs/UPSTREAM_BUG_LK_BRIDGE_UNCPL.md`](docs/UPSTREAM_BUG_LK_BRIDGE_UNCPL.md) | The `lk_bridge_uncpl` adjoint bug, full reproducer |
+| `jtmol.pose` | `PoseStack` and `PackedBlockTypes` as JAX pytrees, `PoseStackBuilder` |
+| `jtmol.score` | The energy terms, `ScoreFunction` and the whole-pose and block-pair scoring modules |
+| `jtmol.nonbonded` | Pair terms on a neighbour list, behind `fast_scorer` |
+| `jtmol.optimization` | L-BFGS in Cartesian and kinematic coordinates |
+| `jtmol.kinematics` | Fold forest, forward and inverse kinematics |
+| `jtmol.pack`, `jtmol.relax` | Rotamer packing, sequence design and FastRelax |
+| `jtmol.analysis` | Hessians, normal modes, a gradient-norm quality score |
+| `jtmol.io`, `jtmol.ligand` | Structure files in (PDB, mmCIF, binary CIF, MOL2, SDF) and out (PDB, mmCIF), poses from a sequence or atom37 coordinates, preparation of ligands, modified residues and glycans |
 
-### Worked examples
+## Documentation
 
-| Script | Topic |
+| Page | Read it for |
 |---|---|
-| [`examples/minimize_1ubq.py`](examples/minimize_1ubq.py) | Single-PDB Cartesian L-BFGS minimization |
-| [`examples/vmap_over_poses.py`](examples/vmap_over_poses.py) | `jit(vmap)` over a pose-stack batch |
-| [`examples/neighbor_list_benchmark.py`](examples/neighbor_list_benchmark.py) | Dense vs cell-list timing on 1ubq |
-| [`examples/differentiable_folding.py`](examples/differentiable_folding.py) | Gradient through forward kinematics |
-| [`examples/vmap_batch_scoring.py`](examples/vmap_batch_scoring.py) | Batched scoring over a coordinate batch |
+| [`docs/PORT_NOTES.md`](docs/PORT_NOTES.md) | What jtmol and tmol 1.0 each have, and how their energies differ |
+| [`docs/PARITY.md`](docs/PARITY.md) | Per-term agreement with tmol 1.0.0 |
+| [`docs/LIGANDS.md`](docs/LIGANDS.md) | Scoring a protein-ligand complex |
+| [`docs/PHYSICS.md`](docs/PHYSICS.md) | What each energy channel computes |
+| [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) | How the package is organized |
+| [`CONTRIBUTING.md`](CONTRIBUTING.md) | Conventions, and how to add an energy term |
 
-## Credit / upstream
+The scripts in [`examples/`](examples/) run end to end on the bundled
+structure: minimization, `vmap` over conformations, the gradient of the
+energy inside a larger JAX function, and a dense against neighbour-list
+timing.
 
-All physics, parameters, residue-type definitions, scoring database
-YAMLs, and rotamer libraries come verbatim from upstream tmol by the
-[Baker Lab / UW Institute for Protein
-Design](https://www.ipd.uw.edu/). jtmol is a JAX re-implementation of
-their work; please cite upstream if you use jtmol in published work:
+## Credit
 
-- Upstream: <https://github.com/uw-ipd/tmol>
-- Rosetta `beta_nov2016`: Park *et al.*,
-  *J. Chem. Theory Comput.* 2016, 12, 12, 6201–6212.
+The physics, parameters, residue definitions and rotamer libraries are those
+of tmol and Rosetta. If you use jtmol in published work, cite them:
 
-## License
+- tmol: <https://github.com/RosettaCommons/tmol>
+- `beta_nov2016`: Park *et al.*, *J. Chem. Theory Comput.* 2016, 12, 6201-6212.
+- The Rosetta all-atom energy function: Alford *et al.*,
+  *J. Chem. Theory Comput.* 2017, 13, 3031-3048.
 
-Apache-2.0, matching upstream tmol. See [`LICENSE`](LICENSE).
+## Licence
+
+BSD-3-Clause, as tmol 1.0. See [`LICENSE`](LICENSE) and [`NOTICE`](NOTICE).

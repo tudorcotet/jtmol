@@ -1,7 +1,7 @@
 """Cubic-Hermite polynomial interpolation in pure JAX.
 
-Port of ``tmol/score/common/cubic_hermite_polynomial.hh``. We only port
-the ``V`` (value) variants — JAX's ``jax.grad`` handles derivatives, so
+Port of ``tmol/score/common/cubic_hermite_polynomial.hh``. Only
+the ``V`` (value) variants are ported - ``jax.grad`` handles derivatives, so
 the C++ ``_dx`` / ``_V_dV`` helpers are unnecessary.
 
 A cubic Hermite polynomial is defined by the value and first derivative
@@ -21,8 +21,7 @@ def interpolate_t(t: Array, p0: Array, dp0: Array, p1: Array, dp1: Array) -> Arr
     Upstream formula from ``cubic_hermite_polynomial.hh``.
     """
     return p0 + t * (
-        dp0
-        + t * (-2 * dp0 - dp1 - 3 * p0 + 3 * p1 + t * (dp0 + dp1 + 2 * p0 - 2 * p1))
+        dp0 + t * (-2 * dp0 - dp1 - 3 * p0 + 3 * p1 + t * (dp0 + dp1 + 2 * p0 - 2 * p1))
     )
 
 
@@ -54,9 +53,7 @@ def interpolate(
     return interpolate_t(t, y0, dp0, y1, dp1)
 
 
-def interpolate_to_zero(
-    x: Array, x0: Array, y0: Array, dy0: Array, x1: Array
-) -> Array:
+def interpolate_to_zero(x: Array, x0: Array, y0: Array, dy0: Array, x1: Array) -> Array:
     """Cubic Hermite interpolation of ``y`` on ``[x0, x1]`` to
     ``(y1, dy1) == (0, 0)`` at ``x1``.
     """

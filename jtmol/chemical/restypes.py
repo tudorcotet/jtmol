@@ -9,7 +9,7 @@ in constant-time form.
 
 The upstream class is an ``attr.s`` dataclass whose fields have
 ``default`` factories that compute themselves on-demand from the raw
-residue data. We keep that same pattern here: each ``attr.ib(...)``
+residue data. The same pattern is kept here: each ``attr.ib(...)``
 field has a ``@field.default`` method so the class can be instantiated
 with just the raw fields and have the rest computed automatically.
 
@@ -19,6 +19,7 @@ No torch, no numba. Only numpy + scipy.sparse.csgraph for shortest-path.
 from __future__ import annotations
 
 import typing
+from enum import IntEnum
 from typing import (
     Dict,
     List,
@@ -43,6 +44,15 @@ from jtmol.chemical.constants import (
     MAX_SIG_BOND_SEPARATION,
 )
 from jtmol.chemical.ideal_coords import build_coords_from_icoors
+
+
+class BondType(IntEnum):
+    """Covalent bond orders of the residue-type topology."""
+
+    SINGLE = 1
+    DOUBLE = 2
+    TRIPLE = 3
+    AROMATIC = 4
 
 
 AtomIndex = NewType("AtomIndex", int)
@@ -90,7 +100,7 @@ class RefinedResidueType(RawResidueType):
 
     @atom_to_idx.default
     def _setup_atom_to_idx(self) -> Mapping[str, AtomIndex]:
-        # plain dict is fine; we never mutate
+        # a plain dict; it is never mutated
         return {a.name: i for i, a in enumerate(self.atoms)}
 
     @property
@@ -128,7 +138,7 @@ class RefinedResidueType(RawResidueType):
         """Directed bond edges: each undirected bond (a, b) appears twice,
         as (a, b) and (b, a)."""
         seen: Set[Tuple[int, int]] = set()
-        for a_name, b_name in self.bonds:
+        for a_name, b_name, *_ in self.bonds:
             ai = self.atom_to_idx[a_name]
             bi = self.atom_to_idx[b_name]
             seen.add((ai, bi))
@@ -136,6 +146,28 @@ class RefinedResidueType(RawResidueType):
         bond_array = np.array(sorted(seen), dtype=np.int32).reshape(-1, 2)
         bond_array.flags.writeable = False
         return bond_array
+
+    # (atom_i, atom_j) -> BondType value, both directions.
+    bond_to_type: Mapping[Tuple[int, int], int] = attr.ib()
+
+    @bond_to_type.default
+    def _setup_bond_to_type(self) -> Mapping[Tuple[int, int], int]:
+        out: Dict[Tuple[int, int], int] = {}
+        for a_name, b_name, btype, *_ in self.bonds:
+            ai, bi = self.atom_to_idx[a_name], self.atom_to_idx[b_name]
+            out[(ai, bi)] = out[(bi, ai)] = int(BondType[btype])
+        return out
+
+    # (atom_i, atom_j) -> whether the bond is in a ring, both directions.
+    bond_to_ringness: Mapping[Tuple[int, int], bool] = attr.ib()
+
+    @bond_to_ringness.default
+    def _setup_bond_to_ringness(self) -> Mapping[Tuple[int, int], bool]:
+        out: Dict[Tuple[int, int], bool] = {}
+        for a_name, b_name, _btype, in_ring in self.bonds:
+            ai, bi = self.atom_to_idx[a_name], self.atom_to_idx[b_name]
+            out[(ai, bi)] = out[(bi, ai)] = bool(in_ring)
+        return out
 
     # ---- connections ---------------------------------------------------
 
@@ -161,9 +193,19 @@ class RefinedResidueType(RawResidueType):
 
     @ordered_connection_atoms.default
     def _setup_ordered_connections(self) -> np.ndarray:
-        return np.array(
-            [self.atom_to_idx[c.atom] for c in self.connections], dtype=np.int32
-        )
+        return np.array([self.atom_to_idx[c.atom] for c in self.connections], dtype=np.int32)
+
+    connection_bond_types: np.ndarray = attr.ib()
+
+    @connection_bond_types.default
+    def _setup_connection_bond_types(self) -> np.ndarray:
+        return np.array([int(BondType[c.type]) for c in self.connections], dtype=np.int32)
+
+    connection_bond_in_ring: np.ndarray = attr.ib()
+
+    @connection_bond_in_ring.default
+    def _setup_connection_bond_in_ring(self) -> np.ndarray:
+        return np.array([bool(c.in_ring) for c in self.connections], dtype=bool)
 
     # ---- "all bonds" (intra + inter) ----------------------------------
     #
@@ -325,7 +367,7 @@ class RefinedResidueType(RawResidueType):
         pd[pd == np.inf] = MAX_SIG_BOND_SEPARATION
         return pd.astype(np.int32)
 
-    # Alias requested by the task spec -- same object as path_distance.
+    # Alias for path_distance.
     @property
     def intrares_path_distance(self) -> np.ndarray:
         return self.path_distance
@@ -338,36 +380,40 @@ class RefinedResidueType(RawResidueType):
     def _setup_atom_paths_from_conn(self) -> np.ndarray:
         n_conns = len(self.connections)
 
-        atom_paths = np.full(
-            (n_conns, MAX_PATHS_FROM_CONNECTION, 3), -1, dtype=np.int32
-        )
+        atom_paths = np.full((n_conns, MAX_PATHS_FROM_CONNECTION, 3), -1, dtype=np.int32)
 
         if n_conns == 0:
             return atom_paths
 
+        # Virtual atoms have no bonded geometry to reach.
+        virtual = {self.atom_to_idx[name] for name in self.properties.virtual}
+        bondmap: Dict[int, List[int]] = {}
+        for b0, b1 in self.bond_indices.tolist():
+            if b0 not in virtual and b1 not in virtual:
+                bondmap.setdefault(b0, []).append(b1)
+
+        def partners(atom: int, back: Optional[int] = None) -> List[int]:
+            # An atom with more than three partners besides the way back (a
+            # cluster metal, a bridging oxide) keeps the first three.
+            out = bondmap.get(atom, [])
+            rest = [a for a in out if a != back]
+            if len(rest) > 3:
+                out = ([back] if back in out else []) + rest[:3]
+            return out + [-1] * (3 - len(out))
+
         def get_paths_length_3(connection) -> np.ndarray:
             paths = np.full((MAX_PATHS_FROM_CONNECTION, 3), -1, dtype=np.int32)
-
-            bondmap: Dict[int, List[int]] = {-1: []}
-            for bond in self.bond_indices:
-                b0 = int(bond[0])
-                if b0 not in bondmap:
-                    bondmap[b0] = []
-                bondmap[b0].append(int(bond[1]))
-
             atom0 = self.atom_to_idx[connection.atom]
             paths[0] = (atom0, -1, -1)
 
             idx = 1
-            neighbors = bondmap.get(atom0, []) + [-1] * (3 - len(bondmap.get(atom0, [])))
-            for atom1 in neighbors:
+            for atom1 in partners(atom0):
                 if atom1 != -1:
                     paths[idx] = (atom0, atom1, -1)
                 idx += 1
 
-            for atom1 in neighbors:
-                n2 = bondmap.get(atom1, []) + [-1] * (3 - len(bondmap.get(atom1, [])))
-                for atom2 in n2:
+            for atom1 in partners(atom0):
+                for atom2 in partners(atom1, atom0):
                     if atom2 != atom0 and atom2 != -1:
                         paths[idx] = (atom0, atom1, atom2)
                     if atom2 != atom0:
@@ -388,9 +434,7 @@ class RefinedResidueType(RawResidueType):
     @atom_downstream_of_conn.default
     def _setup_atom_downstream_of_conn(self) -> np.ndarray:
         n_conns = len(self.connections)
-        atom_downstream_of_conn = np.full(
-            (n_conns, self.n_atoms), -1, dtype=np.int32
-        )
+        atom_downstream_of_conn = np.full((n_conns, self.n_atoms), -1, dtype=np.int32)
         for i in range(n_conns):
             i_conn_atom = self.atom_to_idx[self.connections[i].atom]
             if self.connections[i].name == "down":
@@ -399,6 +443,11 @@ class RefinedResidueType(RawResidueType):
                     atom_downstream_of_conn[i, :] = i_conn_atom
                 else:
                     assert mc_ats[0] == self.connections[i].atom
+                    if len(mc_ats) == 1:
+                        # A cap has no atom farther along its backbone; the
+                        # rest keep the undefined-depth sentinel.
+                        atom_downstream_of_conn[i, 0] = i_conn_atom
+                        continue
                     for j in range(self.n_atoms):
                         atom_downstream_of_conn[i, j] = self.atom_to_idx[
                             mc_ats[j] if j < len(mc_ats) else mc_ats[-1]
@@ -409,11 +458,12 @@ class RefinedResidueType(RawResidueType):
                     atom_downstream_of_conn[i, :] = i_conn_atom
                 else:
                     assert mc_ats[-1] == self.connections[i].atom
+                    if len(mc_ats) == 1:
+                        atom_downstream_of_conn[i, 0] = i_conn_atom
+                        continue
                     for j in range(self.n_atoms):
                         atom_downstream_of_conn[i, j] = self.atom_to_idx[
-                            mc_ats[len(mc_ats) - j - 1]
-                            if j < len(mc_ats)
-                            else mc_ats[0]
+                            mc_ats[len(mc_ats) - j - 1] if j < len(mc_ats) else mc_ats[0]
                         ]
             else:
                 # non-polymer connection: walk up parents in icoor tree
@@ -425,9 +475,7 @@ class RefinedResidueType(RawResidueType):
                     if self.icoors[atom_index].name == atom:
                         parent = self.icoors[atom_index].parent
                     else:
-                        parent = next(
-                            x.parent for x in self.icoors if x.name == atom
-                        )
+                        parent = next(x.parent for x in self.icoors if x.name == atom)
         return atom_downstream_of_conn
 
     # ---- icoors --------------------------------------------------------
@@ -446,9 +494,7 @@ class RefinedResidueType(RawResidueType):
 
     @at_to_icoor_ind.default
     def _setup_at_to_icoor_ind(self) -> np.ndarray:
-        return np.array(
-            [self.icoors_index[at.name] for at in self.atoms], dtype=np.int32
-        )
+        return np.array([self.icoors_index[at.name] for at in self.atoms], dtype=np.int32)
 
     icoors_ancestors: np.ndarray = attr.ib()
 
@@ -506,25 +552,10 @@ class RefinedResidueType(RawResidueType):
 
 
 def _refined_from_raw(raw: RawResidueType) -> RefinedResidueType:
-    """Build a ``RefinedResidueType`` from the raw fields of a ``RawResidueType``.
-
-    All the derived fields have defaults so we just copy the raw fields.
-    """
-    return RefinedResidueType(
-        name=raw.name,
-        base_name=raw.base_name,
-        name3=raw.name3,
-        io_equiv_class=raw.io_equiv_class,
-        atoms=raw.atoms,
-        atom_aliases=raw.atom_aliases,
-        bonds=raw.bonds,
-        connections=raw.connections,
-        torsions=raw.torsions,
-        icoors=raw.icoors,
-        properties=raw.properties,
-        chi_samples=raw.chi_samples,
-        default_jump_connection_atom=raw.default_jump_connection_atom,
-    )
+    """Build a ``RefinedResidueType`` from the fields of a ``RawResidueType``;
+    the derived fields compute themselves. A refined type is rebuilt, which
+    is what its derived fields need after ``attr.evolve`` changed a raw one."""
+    return RefinedResidueType(**{f.name: getattr(raw, f.name) for f in attr.fields(RawResidueType)})
 
 
 # --------------------------------------------------------------------- #
@@ -565,9 +596,7 @@ class ResidueTypeSet:
         )
 
     @classmethod
-    def from_restype_list(
-        cls, chemical_db, restypes: List[RefinedResidueType]
-    ) -> "ResidueTypeSet":
+    def from_restype_list(cls, chemical_db, restypes: List[RefinedResidueType]) -> "ResidueTypeSet":
         restype_map: Dict[ResName3, List[RefinedResidueType]] = {}
         for rt in restypes:
             restype_map.setdefault(rt.name3, []).append(rt)
@@ -579,6 +608,7 @@ class ResidueTypeSet:
 
 
 __all__ = [
+    "BondType",
     "AtomIndex",
     "ConnectionIndex",
     "BondCount",

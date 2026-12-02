@@ -42,16 +42,9 @@ def test_cdk2_mol2_atom_typing_parity() -> None:
     got = assign_atom_types_from_mol2(_MOL2)
     assert len(got) == len(ref), f"atom count {len(got)} != reference {len(ref)}"
 
-    mismatches = [
-        (i, name, exp, got[i])
-        for i, (name, exp) in enumerate(ref)
-        if got[i] != exp
-    ]
+    mismatches = [(i, name, exp, got[i]) for i, (name, exp) in enumerate(ref) if got[i] != exp]
     n_match = len(ref) - len(mismatches)
     detail = "\n".join(
-        f"  atom {i} ({name}): expected {exp!r}, got {g!r}"
-        for i, name, exp, g in mismatches
+        f"  atom {i} ({name}): expected {exp!r}, got {g!r}" for i, name, exp, g in mismatches
     )
-    assert not mismatches, (
-        f"cdk2 atom-typing parity {n_match}/{len(ref)}; mismatches:\n{detail}"
-    )
+    assert not mismatches, f"cdk2 atom-typing parity {n_match}/{len(ref)}; mismatches:\n{detail}"

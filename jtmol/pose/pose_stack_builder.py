@@ -1,53 +1,35 @@
-"""PoseStackBuilder — helpers to construct a ``PoseStack`` from higher-level inputs.
+"""PoseStackBuilder - helpers to construct a ``PoseStack`` from higher-level inputs.
 
-Upstream reference: ``tmol/pose/pose_stack_builder.py`` (torch, ~1.7k lines
-that deal with sequences, monomer polymers, disulfides, all-pairs-shortest-path
-over the connection graph, etc.). In the JAX port we only need the slice of
-functionality that bridges **numpy arrays of block-type indices / coordinates**
-into a :class:`jtmol.pose.pose_stack.PoseStack`. Anything that operates on
-string sequences, disulfides, or arbitrary inter-residue graphs is intentionally
-out of scope — those flows either don't exist yet in the JAX port or will be
-added alongside the tests that exercise them.
+Upstream reference: ``tmol/pose/pose_stack_builder.py``. This module bridges
+**numpy arrays of block-type indices / coordinates** into a
+:class:`jtmol.pose.pose_stack.PoseStack`.
 
-Two entry points are provided:
+Entry points:
 
-- :meth:`PoseStackBuilder.from_block_types_and_coords` — the primary "here is
-  a list of poses, each with a block-type array and a flat coord tensor, go
-  pack them" builder. Chain adjacency is used to infer peptide-bond
-  ``inter_residue_connections`` (``conn 0 = down``, ``conn 1 = up``), and
-  ``inter_block_bondsep`` gets a simple 1/6 approximation: ``1`` for directly
-  connected residue pairs (same chain, consecutive residue numbers), ``6``
-  for everything else (where ``6 == MAX_SIG_BOND_SEPARATION``).
-- :meth:`PoseStackBuilder.empty` — lower-level factory that just sizes out
-  all-zero / all-sentinel arrays, for callers that want to fill in coords
-  themselves.
+- :meth:`PoseStackBuilder.from_block_types_and_coords` - packs a list of
+  poses, each given as a block-type array and a flat coordinate array. Chain
+  adjacency gives the peptide-bond ``inter_residue_connections``; disulfides,
+  cyclic closures and other covalent bonds are wired from the optional
+  arguments. ``inter_block_bondsep`` is the shortest path through the
+  resulting connection graph, clamped to ``MAX_SIG_BOND_SEPARATION`` (6).
+- :meth:`PoseStackBuilder.from_block_type_names` - a zero-coordinate stack
+  from per-pose block type names.
+- :meth:`PoseStackBuilder.from_poses` - concatenates pose stacks of different
+  sizes into one padded stack.
 
-Both builders are pure-numpy at construction time and only cast to
-``jax.numpy`` when assembling the final ``PoseStack``; this avoids
-accidentally baking array creation into a traced graph.
+The builders work in numpy and cast to ``jax.numpy`` only when assembling the
+final ``PoseStack``, which keeps array creation out of a traced graph.
 """
 
 from __future__ import annotations
 
 from typing import Any, List, Optional, Sequence, Tuple
 
+import attrs
 import numpy as np
 
-
-# ---------------------------------------------------------------------------
-# Constants matching upstream tmol
-# ---------------------------------------------------------------------------
-
-# The upstream chemical module defines MAX_SIG_BOND_SEPARATION = 6.
-# Any inter-residue connection farther than this is clamped to this value
-# in the count-pair machinery, so `6` effectively means "not directly bonded".
-MAX_SIG_BOND_SEPARATION = 6
-
-# Convention for which connection index is the "down" (N-terminal side) and
-# which is the "up" (C-terminal side) slot on polymeric residues. These
-# match upstream's standard amino-acid block types.
-_DOWN_CONN = 0
-_UP_CONN = 1
+from jtmol.chemical.constants import MAX_SIG_BOND_SEPARATION
+from jtmol.types import as_jnp
 
 
 def _as_np_int(arr, dtype=np.int32) -> np.ndarray:
@@ -56,23 +38,6 @@ def _as_np_int(arr, dtype=np.int32) -> np.ndarray:
     if a.dtype != dtype:
         a = a.astype(dtype)
     return np.ascontiguousarray(a)
-
-
-def _pbt_attr(pbt: Any, name: str, default=None):
-    """Get an attribute off a PackedBlockTypes-like object, tolerating
-    objects that haven't been fully populated yet (e.g. ``empty``).
-
-    Arrays are coerced to numpy for the builder's bookkeeping.
-    """
-    value = getattr(pbt, name, default)
-    if value is None:
-        return default
-    if hasattr(value, "__array__") or isinstance(value, (list, tuple)):
-        try:
-            return np.asarray(value)
-        except Exception:
-            return value
-    return value
 
 
 class PoseStackBuilder:
@@ -89,10 +54,18 @@ class PoseStackBuilder:
         coords_per_pose: Sequence[np.ndarray],
         chain_id_per_pose: Sequence[Sequence[Any]],
         res_num_per_pose: Sequence[Sequence[int]],
-        res_name_per_pose: Optional[Sequence[Sequence[str]]] = None,
         disulfide_pairs_per_pose: Optional[Sequence[Sequence[Tuple[int, int]]]] = None,
+        res_not_connected_per_pose: Optional[Sequence[np.ndarray]] = None,
+        cyclic_closures_per_pose: Optional[Sequence[Sequence[Tuple[int, int]]]] = None,
+        covalent_bonds_per_pose: Optional[Sequence[Sequence[tuple]]] = None,
+        extra_connections_per_pose: Optional[Sequence[Sequence[Tuple[int, int, int, int]]]] = None,
     ) -> Any:
         """Build a :class:`PoseStack` from per-pose numpy arrays.
+
+        ``covalent_bonds_per_pose`` lists, per pose, bonds between residues
+        that are neither polymer bonds nor disulfides, as ``(block_i,
+        atom_name_i, block_j, atom_name_j)``. Each end is wired to the
+        ``conj_`` connection its block type has at that atom.
 
         Parameters
         ----------
@@ -113,28 +86,34 @@ class PoseStackBuilder:
             List of length ``n_poses``. Each element is a sequence of
             length ``n_blocks_this_pose`` containing chain IDs (anything
             hashable; typically a ``str`` like ``"A"`` or an ``int``).
-            These are used both for the numeric ``PoseStack.chain_id_int``
-            tensor (if present) and for ``PDBInfo.chain_id`` string labels.
+            These give both the integer ``PoseStack.chain_id`` and the
+            ``PDBInfo.chain_labels`` strings.
         res_num_per_pose :
             List of length ``n_poses``. Each element is a sequence of
             length ``n_blocks_this_pose`` of integer residue numbers for
             the ``PDBInfo`` record.
-        res_name_per_pose :
-            Optional; per-pose 3-letter residue names. If omitted, we
-            look them up from ``pbt.active_block_types[i].name`` when
-            possible, falling back to ``"UNK"``.
+        res_not_connected_per_pose :
+            Optional; per pose a ``bool[n_blocks, 2]`` array. ``[i, 0]``
+            leaves residue ``i`` unbonded to the residue before it and
+            ``[i, 1]`` to the residue after it, for a gap inside one chain.
+        cyclic_closures_per_pose :
+            Optional; per pose, ``(up_res, down_res)`` pairs. The up
+            connection of ``up_res`` is bonded to the down connection of
+            ``down_res``, closing a head-to-tail cycle.
+        extra_connections_per_pose :
+            Optional; per pose, ``(res, conn, res, conn)`` rows. Each bonds
+            the named connection of one residue to that of another, as a
+            metal's site to its donor atom.
 
         Returns
         -------
         PoseStack
             A ``PoseStack`` with the ``inter_residue_connections`` and
-            ``inter_block_bondsep`` tensors filled in per the chain
-            adjacency approximation described in the module docstring.
+            ``inter_block_bondsep`` tensors filled in from the connection
+            graph described in the module docstring.
         """
-        # Local (lazy) imports so that importing this module does not
-        # require the sibling modules to exist yet — useful for the
-        # parallel port where sibling modules are being written by
-        # peer agents.
+        # Imported here, which keeps the module-level imports to attrs and
+        # numpy.
         import jax.numpy as jnp
 
         from jtmol.pose.pose_stack import PoseStack
@@ -145,9 +124,7 @@ class PoseStackBuilder:
             raise ValueError("from_block_types_and_coords: got zero poses")
 
         # Normalise inputs to numpy early.
-        block_type_inds_per_pose = [
-            _as_np_int(bti) for bti in block_type_inds_per_pose
-        ]
+        block_type_inds_per_pose = [_as_np_int(bti) for bti in block_type_inds_per_pose]
         coords_per_pose = [np.asarray(c, dtype=np.float32) for c in coords_per_pose]
 
         n_blocks_per_pose = np.asarray(
@@ -155,28 +132,16 @@ class PoseStackBuilder:
         )
         max_n_blocks = int(n_blocks_per_pose.max()) if n_poses > 0 else 0
 
-        # PackedBlockTypes shape info.
-        n_atoms_per_bt = _pbt_attr(pbt, "n_atoms")
-        if n_atoms_per_bt is None:
-            raise ValueError(
-                "from_block_types_and_coords: pbt.n_atoms must be populated"
-            )
-        n_atoms_per_bt = np.asarray(n_atoms_per_bt, dtype=np.int32)
-
-        max_n_atoms_per_block = int(_pbt_attr(pbt, "max_n_atoms", 0) or 0)
-        if max_n_atoms_per_block == 0 and n_atoms_per_bt.size > 0:
-            max_n_atoms_per_block = int(n_atoms_per_bt.max())
-
-        max_n_conn = int(_pbt_attr(pbt, "max_n_conn", 2) or 2)
+        n_atoms_per_bt = np.asarray(pbt.n_atoms, dtype=np.int32)
         # Polymeric residues need at least 2 connection slots (down, up).
-        max_n_conn = max(max_n_conn, 2)
+        max_n_conn = max(pbt.max_n_conn, 2)
 
         # ------------------------------------------------------------------
-        # Allocate output arrays (numpy for now, cast to jax at the end).
+        # Allocate output arrays (numpy here, cast to jax at the end).
         # ------------------------------------------------------------------
         block_type_ind = np.full((n_poses, max_n_blocks), -1, dtype=np.int32)
 
-        # Sum up atom counts so we can pack coords into an
+        # Sum up atom counts to pack coords into an
         # [n_poses, max_n_atoms_per_pose, 3] slab.
         n_atoms_per_block = np.zeros((n_poses, max_n_blocks), dtype=np.int32)
         for p, bti in enumerate(block_type_inds_per_pose):
@@ -191,12 +156,10 @@ class PoseStackBuilder:
         # exclusive cumsum along the block axis = start offsets
         cumsum = np.cumsum(n_atoms_per_block, axis=1, dtype=np.int32)
         block_coord_offset = cumsum - n_atoms_per_block
-        total_atoms_per_pose = cumsum[:, -1] if max_n_blocks > 0 else np.zeros(
-            (n_poses,), dtype=np.int32
+        total_atoms_per_pose = (
+            cumsum[:, -1] if max_n_blocks > 0 else np.zeros((n_poses,), dtype=np.int32)
         )
-        max_n_atoms_per_pose = (
-            int(total_atoms_per_pose.max()) if n_poses > 0 else 0
-        )
+        max_n_atoms_per_pose = int(total_atoms_per_pose.max()) if n_poses > 0 else 0
 
         # Pack coords.
         coords = np.zeros((n_poses, max_n_atoms_per_pose, 3), dtype=np.float32)
@@ -211,8 +174,8 @@ class PoseStackBuilder:
                 coords[p, : c.shape[0]] = c
 
         # ------------------------------------------------------------------
-        # chain_id (integer) — remap per-pose chain labels to 0..k-1.
-        # We do this per-pose so pose A's "A" and pose B's "A" may
+        # chain_id (integer) - remap per-pose chain labels to 0..k-1.
+        # The remap is per pose, so pose A's "A" and pose B's "A" may
         # independently be chain 0 without implying they're the same
         # physical chain.
         # ------------------------------------------------------------------
@@ -256,39 +219,17 @@ class PoseStackBuilder:
             (n_poses, max_n_blocks, max_n_conn, 2), -1, dtype=np.int32
         )
 
-        # Cache per-block-type up/down connection indices so we only
-        # hit Python attribute lookups once per unique block type.
-        abt_lookup = _pbt_attr(pbt, "active_block_types", None)
+        abt_lookup = pbt.active_block_types
 
         def _up_down_for_bt(bt_ind: int) -> Tuple[int, int]:
-            if abt_lookup is None or bt_ind < 0 or bt_ind >= len(abt_lookup):
-                # Legacy fallback: assume the default (down, up) order.
-                return (_DOWN_CONN, _UP_CONN)
+            # -1 where the block type has no such connection (a terminus,
+            # an ion, a free ligand).
             bt = abt_lookup[bt_ind]
-            up = getattr(bt, "up_connection_ind", -1)
-            down = getattr(bt, "down_connection_ind", -1)
-            # Legacy fallback: if the block type doesn't advertise these
-            # fields (e.g. mock objects in tests), scan the ``connections``
-            # list for name matches.
-            if up == -1 and down == -1:
-                for k, c in enumerate(getattr(bt, "connections", ()) or ()):
-                    if getattr(c, "name", None) == "up":
-                        up = k
-                    elif getattr(c, "name", None) == "down":
-                        down = k
-            if up == -1 and down == -1:
-                return (_DOWN_CONN, _UP_CONN)
-            return (int(down), int(up))
+            return bt.down_connection_ind, bt.up_connection_ind
 
-        # The chain-adjacency matrix we build for bondsep also needs the
-        # same list of (i, j) "directly connected" pairs, so we capture
-        # them here, tagged with the specific (up, down) slot indices.
-        directly_connected_pairs: List[List[tuple]] = []
         for p in range(n_poses):
             nb_p = int(n_blocks_per_pose[p])
-            pairs_p: List[tuple] = []
             if nb_p == 0:
-                directly_connected_pairs.append(pairs_p)
                 continue
 
             chain_p = chain_id_int[p, :nb_p]
@@ -297,28 +238,19 @@ class PoseStackBuilder:
             # Scan consecutive block slots. If two real residues share a
             # chain, they are "directly connected" by a peptide bond.
             #
-            # NOTE: we deliberately do NOT require residue-number
-            # consecutivity here (i.e. we do NOT check ``res_num[j] -
-            # res_num[i] == 1``). Upstream tmol's
-            # ``determine_chain_ending_status`` only breaks the peptide
-            # bond on (a) a true chain-id change or (b) an explicit
-            # ``res_not_connected`` flag. A same-chain residue-number
-            # *gap* (e.g. 3plc with author residues 26 -> 35 across an
-            # 8-residue missing-density region) is still treated as a
-            # connected pair by upstream — the resulting rama / omega /
-            # cart-torsion contributions on the residues bracketing the
-            # gap are mathematically "wrong" but they are also the
-            # numbers we are measuring parity against. Adding a
-            # res_num delta check here used to under-count those
-            # contributions by ~15-30 % on disulfide-rich PDBs like
-            # 3plc (rama, omega, dunbrack_rotdev, cart_torsions all
-            # diverged from upstream). See docs/PARITY.md.
+            # A gap in residue numbering alone does not break the bond.
+            # Only a chain change or a ``res_not_connected`` flag does,
+            # as in upstream's ``determine_chain_ending_status``.
             for i in range(nb_p - 1):
                 j = i + 1
                 if bti_p[i] < 0 or bti_p[j] < 0:
                     continue
                 if chain_p[i] != chain_p[j] or chain_p[i] < 0:
                     continue
+                if res_not_connected_per_pose is not None:
+                    nc = res_not_connected_per_pose[p]
+                    if nc[i][1] or nc[j][0]:
+                        continue
                 _, up_i = _up_down_for_bt(int(bti_p[i]))
                 down_j, _ = _up_down_for_bt(int(bti_p[j]))
                 if up_i < 0 or down_j < 0:
@@ -329,8 +261,11 @@ class PoseStackBuilder:
                 inter_residue_connections[p, i, up_i, 1] = down_j
                 inter_residue_connections[p, j, down_j, 0] = i
                 inter_residue_connections[p, j, down_j, 1] = up_i
-                pairs_p.append((i, j, up_i, down_j))
-            directly_connected_pairs.append(pairs_p)
+            for i, j in (cyclic_closures_per_pose or [()] * n_poses)[p]:
+                _, up_i = _up_down_for_bt(int(bti_p[i]))
+                down_j, _ = _up_down_for_bt(int(bti_p[j]))
+                inter_residue_connections[p, i, up_i] = (j, down_j)
+                inter_residue_connections[p, j, down_j] = (i, up_i)
 
         # ------------------------------------------------------------------
         # Disulfide-bond inter-residue connections (CYD-SG to CYD-SG).
@@ -339,29 +274,15 @@ class PoseStackBuilder:
         # slots; CYD additionally carries a ``dslf`` connection on its
         # SG atom (slot index 2 for mid-chain CYD, 1 for terminal CYD
         # variants). When the caller passes ``disulfide_pairs_per_pose``
-        # we wire each (i, j) pair so cart-bonded sees the SG-SG bond
+        # each (i, j) pair is wired so cart-bonded sees the SG-SG bond
         # and bondsep counts it as one chemical bond (not "infinity").
         # ------------------------------------------------------------------
         def _dslf_conn_for_bt(bt_ind: int) -> int:
-            """Return the ``dslf`` connection index for a CYD-flavoured
-            block type, or -1 if the block has no such connection.
-            """
-            if abt_lookup is None or bt_ind < 0 or bt_ind >= len(abt_lookup):
-                return -1
-            bt = abt_lookup[bt_ind]
-            for k, c in enumerate(getattr(bt, "connections", ()) or ()):
-                if getattr(c, "name", None) == "dslf":
-                    return k
-            return -1
+            """The ``dslf`` connection index of a block type, or -1."""
+            return abt_lookup[bt_ind].connection_to_cidx.get("dslf", -1)
 
-        # Capture disulfide pair wiring per pose, tagged with the
-        # (dslf_i, dslf_j) connection-slot pair so bondsep wiring below
-        # can mirror what we wrote into inter_residue_connections.
-        disulfide_wired_per_pose: List[List[tuple]] = []
         for p in range(n_poses):
-            dslf_pairs_p_out: List[tuple] = []
             if disulfide_pairs_per_pose is None:
-                disulfide_wired_per_pose.append(dslf_pairs_p_out)
                 continue
             pairs = disulfide_pairs_per_pose[p] if p < len(disulfide_pairs_per_pose) else ()
             nb_p = int(n_blocks_per_pose[p])
@@ -376,7 +297,7 @@ class PoseStackBuilder:
                 dslf_j = _dslf_conn_for_bt(bt_j)
                 if dslf_i < 0 or dslf_j < 0:
                     # One of the two CYDs doesn't carry a dslf
-                    # connection slot — would happen if the variant
+                    # connection slot - would happen if the variant
                     # promotion fell back to vanilla CYS. Skip the
                     # wiring; cart-bonded will still see a long SG-SG
                     # "non-bond" distance, but at least the
@@ -386,9 +307,72 @@ class PoseStackBuilder:
                 inter_residue_connections[p, i, dslf_i, 1] = dslf_j
                 inter_residue_connections[p, j, dslf_j, 0] = i
                 inter_residue_connections[p, j, dslf_j, 1] = dslf_i
-                dslf_pairs_p_out.append((i, j, dslf_i, dslf_j))
-            disulfide_wired_per_pose.append(dslf_pairs_p_out)
 
+        def _conj_conn_for_bt(bt_ind: int, atom_name: str) -> int:
+            for k, c in enumerate(abt_lookup[bt_ind].connections):
+                if c.name.startswith("conj_") and c.atom == atom_name:
+                    return k
+            return -1
+
+        for p, bonds in enumerate(covalent_bonds_per_pose or ()):
+            for i, atom_i, j, atom_j in bonds:
+                conn_i = _conj_conn_for_bt(int(block_type_ind[p, i]), atom_i)
+                conn_j = _conj_conn_for_bt(int(block_type_ind[p, j]), atom_j)
+                if conn_i < 0 or conn_j < 0:
+                    raise ValueError(
+                        f"no connection for the bond between residue {i} {atom_i} "
+                        f"and residue {j} {atom_j}"
+                    )
+                inter_residue_connections[p, i, conn_i] = (j, conn_j)
+                inter_residue_connections[p, j, conn_j] = (i, conn_i)
+
+        for p, rows in enumerate(extra_connections_per_pose or ()):
+            for i, conn_i, j, conn_j in rows:
+                inter_residue_connections[p, i, conn_i] = (j, conn_j)
+                inter_residue_connections[p, j, conn_j] = (i, conn_i)
+
+        inter_block_bondsep = cls._inter_block_bondsep_from_connections(
+            pbt, block_type_ind, inter_residue_connections
+        )
+
+        pdb_info = PDBInfo.default(block_type_ind, chain_id_int, max_n_atoms_per_pose)
+        for p in range(n_poses):
+            nb_p = int(n_blocks_per_pose[p])
+            pdb_info.chain_labels[p, :nb_p] = chain_labels_per_pose[p]
+            pdb_info.residue_labels[p, :nb_p] = np.asarray(res_num_per_pose[p], dtype=np.int64)
+
+        # ------------------------------------------------------------------
+        # Cast to jax arrays and assemble the PoseStack.
+        # ------------------------------------------------------------------
+        block_coord_offset_j = as_jnp(np.asarray(block_coord_offset, dtype=np.int32))
+        block_coord_offset64_j = as_jnp(np.asarray(block_coord_offset, dtype=np.int64))
+
+        return PoseStack(
+            packed_block_types=pbt,
+            coords=jnp.asarray(coords, dtype=jnp.float32),
+            block_coord_offset=block_coord_offset_j,
+            block_coord_offset64=block_coord_offset64_j,
+            inter_residue_connections=jnp.asarray(inter_residue_connections, dtype=jnp.int32),
+            inter_block_bondsep=jnp.asarray(inter_block_bondsep, dtype=jnp.int32),
+            block_type_ind=jnp.asarray(block_type_ind, dtype=jnp.int32),
+            pdb_info=pdb_info,
+            chain_id=jnp.asarray(chain_id_int, dtype=jnp.int32),
+        )
+
+    @staticmethod
+    def _inter_block_bondsep_from_connections(
+        pbt: Any, block_type_ind: np.ndarray, inter_residue_connections: np.ndarray
+    ) -> np.ndarray:
+        """Bond separations between the connection points of every block pair.
+
+        ``int32[n_poses, max_n_blocks, max_n_blocks, max_n_conn, max_n_conn]``,
+        from the block types' own connection-to-connection path lengths and
+        the wired ``inter_residue_connections``.
+        """
+        block_type_ind = np.asarray(block_type_ind)
+        inter_residue_connections = np.asarray(inter_residue_connections)
+        n_poses, max_n_blocks, max_n_conn = inter_residue_connections.shape[:3]
+        abt_lookup = pbt.active_block_types
         # ------------------------------------------------------------------
         # inter_block_bondsep
         #
@@ -404,10 +388,8 @@ class PoseStackBuilder:
         #      the above through the inter-residue connection graph.
         # Unused conn slots (above ``n_conn`` for a block type) stay at
         # MAX_SIG_BOND_SEPARATION (== 6). This mirrors upstream's
-        # ``PoseStackBuilder._calculate_interblock_bondsep_from_connectivity_graph``
-        # closely enough for fa_elec / fa_ljatr / etc. count_pair scaling
-        # to match bit-exact for non-trivial chains (1r21's 5xHIS_POS panel
-        # was the original parity blocker).
+        # ``PoseStackBuilder._calculate_interblock_bondsep_from_connectivity_graph``,
+        # which the count_pair scaling of fa_elec / fa_ljatr / etc. reads.
         # ------------------------------------------------------------------
         inter_block_bondsep = np.full(
             (n_poses, max_n_blocks, max_n_blocks, max_n_conn, max_n_conn),
@@ -418,31 +400,20 @@ class PoseStackBuilder:
         # Per-block intra-block conn-to-conn distances, looked up from the
         # block type's ``intrares_path_distance`` (an [n_atoms, n_atoms]
         # bondsep matrix). Indexed by the *connection* slot index, which
-        # we map to the underlying atom index via ``bt.connections[c].atom``.
+        # maps to the underlying atom index via ``bt.connections[c].atom``.
         def _conn_atom_indices(bt: Any) -> List[int]:
             atom_to_idx = {a.name: i for i, a in enumerate(bt.atoms)}
-            out: List[int] = []
-            for c in (getattr(bt, "connections", ()) or ()):
-                at_name = getattr(c, "atom", None)
-                out.append(int(atom_to_idx.get(at_name, -1)))
-            return out
+            return [int(atom_to_idx.get(c.atom, -1)) for c in bt.connections]
 
         for p in range(n_poses):
-            for k in range(int(n_blocks_per_pose[p])):
+            for k in range(max_n_blocks):
                 bt_ind = int(block_type_ind[p, k])
-                if bt_ind < 0 or abt_lookup is None:
+                if bt_ind < 0:
                     continue
                 bt = abt_lookup[bt_ind]
-                ipd = getattr(bt, "intrares_path_distance", None)
                 conn_atoms_for_bt = _conn_atom_indices(bt)
                 n_conn_bt = len(conn_atoms_for_bt)
-                if ipd is None or n_conn_bt == 0:
-                    # Fallback: at least put 0 on the (ci, ci) entries we
-                    # actually have.
-                    for ci in range(n_conn_bt):
-                        inter_block_bondsep[p, k, k, ci, ci] = 0
-                    continue
-                ipd_arr = np.asarray(ipd, dtype=np.int32)
+                ipd_arr = np.asarray(bt.intrares_path_distance, dtype=np.int32)
                 for ci in range(n_conn_bt):
                     ai = conn_atoms_for_bt[ci]
                     if ai < 0 or ai >= ipd_arr.shape[0]:
@@ -456,23 +427,16 @@ class PoseStackBuilder:
                             d = MAX_SIG_BOND_SEPARATION
                         inter_block_bondsep[p, k, k, ci, cj] = d
 
-        # Wire the direct-connection pairs using the per-block-type
-        # connection indices recorded above.
-        for p, pairs_p in enumerate(directly_connected_pairs):
-            for i, j, up_i, down_j in pairs_p:
-                inter_block_bondsep[p, i, j, up_i, down_j] = 1
-                inter_block_bondsep[p, j, i, down_j, up_i] = 1
-
-        # Disulfide bondsep: SG-SG is one chemical bond.
-        for p, dslf_pairs_p in enumerate(disulfide_wired_per_pose):
-            for i, j, dslf_i, dslf_j in dslf_pairs_p:
-                inter_block_bondsep[p, i, j, dslf_i, dslf_j] = 1
-                inter_block_bondsep[p, j, i, dslf_j, dslf_i] = 1
+        # A wired connection is one chemical bond: a polymer bond, a
+        # disulfide, a covalent attachment or a cut between ligand fragments.
+        for p, i, ci in zip(*np.nonzero(inter_residue_connections[..., 0] >= 0)):
+            j, cj = inter_residue_connections[p, i, ci]
+            inter_block_bondsep[p, i, j, ci, cj] = 1
 
         # All-pairs-shortest-path over the inter-residue connection graph
         # to propagate multi-hop bondseps. Each "node" is a (block, conn)
         # pair; the edge weight from (i, ca) to (j, cb) is the value already
-        # written above. We run Floyd-Warshall on the flat (B * C)-sized
+        # written above. Floyd-Warshall runs on the flat (B * C)-sized
         # graph per pose, clamping to MAX_SIG_BOND_SEPARATION.
         if max_n_blocks > 0 and max_n_conn > 0:
             BC = max_n_blocks * max_n_conn
@@ -487,170 +451,157 @@ class PoseStackBuilder:
                 )
                 # Mark "unreal" pconn slots (above n_conn for a block, or
                 # for padding blocks) so APSP doesn't route through them.
-                # We do this by checking the diagonal: real pconn slots
+                # The diagonal tells them apart: real pconn slots
                 # have flat[i, i] == 0 (set above), padding has 6.
-                real_pconn = (flat.diagonal() == 0)
-                # Floyd-Warshall.
-                for k_node in range(BC):
-                    if not real_pconn[k_node]:
-                        continue
-                    fk = flat[:, k_node : k_node + 1] + flat[k_node : k_node + 1, :]
-                    np.minimum(flat, fk, out=flat)
+                real_pconn = np.flatnonzero(flat.diagonal() == 0)
+                # Floyd-Warshall over the real slots only: an ion's six site
+                # connections widen every block's slot count.
+                sub = flat[np.ix_(real_pconn, real_pconn)]
+                for k_node in range(len(real_pconn)):
+                    fk = sub[:, k_node : k_node + 1] + sub[k_node : k_node + 1, :]
+                    np.minimum(sub, fk, out=sub)
+                flat[np.ix_(real_pconn, real_pconn)] = sub
                 np.minimum(flat, MAX_SIG_BOND_SEPARATION, out=flat)
-                inter_block_bondsep[p] = (
-                    flat.reshape(max_n_blocks, max_n_conn, max_n_blocks, max_n_conn)
-                    .transpose(0, 2, 1, 3)
-                )
+                inter_block_bondsep[p] = flat.reshape(
+                    max_n_blocks, max_n_conn, max_n_blocks, max_n_conn
+                ).transpose(0, 2, 1, 3)
 
-        # ------------------------------------------------------------------
-        # PDBInfo
-        # ------------------------------------------------------------------
-        # res_num as dense padded array.
-        res_num = np.full((n_poses, max_n_blocks), -1, dtype=np.int32)
-        for p in range(n_poses):
-            rn = np.asarray(res_num_per_pose[p], dtype=np.int32)
-            if len(rn) != n_blocks_per_pose[p]:
-                raise ValueError(
-                    f"res_num_per_pose[{p}] has len {len(rn)} but expected "
-                    f"{n_blocks_per_pose[p]}."
-                )
-            res_num[p, : len(rn)] = rn
+        return inter_block_bondsep
 
-        # Per-block residue names.
-        abt = _pbt_attr(pbt, "active_block_types", None)
-
-        def _bt_name(bt_ind: int) -> str:
-            if bt_ind < 0 or abt is None or bt_ind >= len(abt):
-                return "UNK"
-            return str(getattr(abt[bt_ind], "name", "UNK"))
-
-        if res_name_per_pose is None:
-            res_name_per_pose = []
-            for p in range(n_poses):
-                names_p: List[str] = []
-                for b in range(int(n_blocks_per_pose[p])):
-                    names_p.append(_bt_name(int(block_type_ind[p, b])))
-                res_name_per_pose.append(names_p)
-        res_name_per_pose = [list(r) for r in res_name_per_pose]
-
-        # Per-atom record type: default all atoms "ATOM".
-        atom_record_type: List[List[List[str]]] = []
-        for p in range(n_poses):
-            pose_rec: List[List[str]] = []
-            for b in range(int(n_blocks_per_pose[p])):
-                bt_ind = int(block_type_ind[p, b])
-                if bt_ind < 0:
-                    pose_rec.append([])
-                    continue
-                pose_rec.append(["ATOM"] * int(n_atoms_per_bt[bt_ind]))
-            atom_record_type.append(pose_rec)
-
-        pdb_info = PDBInfo(
-            chain_id=chain_labels_per_pose,
-            res_num=res_num,
-            res_name=res_name_per_pose,
-            atom_record_type=atom_record_type,
-        )
-
-        # ------------------------------------------------------------------
-        # Cast to jax arrays and assemble the PoseStack.
-        # ------------------------------------------------------------------
-        block_coord_offset_j = jnp.asarray(block_coord_offset, dtype=jnp.int32)
-        block_coord_offset64_j = block_coord_offset_j.astype(jnp.int64)
-
-        return PoseStack(
-            packed_block_types=pbt,
-            coords=jnp.asarray(coords, dtype=jnp.float32),
-            block_coord_offset=block_coord_offset_j,
-            block_coord_offset64=block_coord_offset64_j,
-            inter_residue_connections=jnp.asarray(
-                inter_residue_connections, dtype=jnp.int32
-            ),
-            inter_block_bondsep=jnp.asarray(inter_block_bondsep, dtype=jnp.int32),
-            block_type_ind=jnp.asarray(block_type_ind, dtype=jnp.int32),
-            pdb_info=pdb_info,
-        )
-
-    # ------------------------------------------------------------------
-    # Low-level "empty" factory
-    # ------------------------------------------------------------------
     @classmethod
-    def empty(cls, pbt: Any, n_poses: int, max_n_blocks: int) -> Any:
-        """Create an all-zero / all-sentinel ``PoseStack`` skeleton.
+    def from_block_type_names(
+        cls,
+        packed_block_types: Any,
+        sequences: Sequence[Sequence[str]],
+        chain_lengths: Sequence[Sequence[int]],
+    ) -> Any:
+        """Construct a zero-coordinate PoseStack from per-pose block type names.
 
-        The caller is expected to fill in the ``coords``, ``block_type_ind``,
-        etc. via :meth:`PoseStack.replace` or jax functional updates.
+        ``chain_lengths`` gives, per pose, the number of residues in each
+        chain. A name may carry a disulfide as ``"CYD--dslf-label"``, where
+        ``label`` pairs up the two partners. Upstream accepts any connection
+        name in that position; ``dslf`` is the only non-polymer connection
+        the residue types here have.
+        """
+        index = {bt.name: i for i, bt in enumerate(packed_block_types.active_block_types)}
+        block_types, chains, numbers, disulfides = [], [], [], []
+        for names, lengths in zip(sequences, chain_lengths):
+            if sum(lengths) != len(names):
+                raise ValueError("chain_lengths must sum to the number of residues")
+            types, partners = [], {}
+            for pos, name in enumerate(names):
+                base, _, link = name.partition("--")
+                if base not in index:
+                    raise ValueError(f"unknown block type {base!r}")
+                types.append(index[base])
+                if link:
+                    conn, _, label = link.partition("-")
+                    if conn != "dslf":
+                        raise ValueError(f"unsupported connection {conn!r} in {name!r}")
+                    partners.setdefault(label, []).append(pos)
+            if any(len(pair) != 2 for pair in partners.values()):
+                raise ValueError("each connection label must appear exactly twice")
+            block_types.append(np.asarray(types, dtype=np.int32))
+            chains.append([chr(ord("A") + c) for c, n in enumerate(lengths) for _ in range(n)])
+            numbers.append(list(range(1, len(names) + 1)))
+            disulfides.append([tuple(pair) for pair in partners.values()])
+        n_atoms = np.asarray(packed_block_types.n_atoms)
+        return cls.from_block_types_and_coords(
+            packed_block_types,
+            block_types,
+            [np.zeros((int(n_atoms[t].sum()), 3), dtype=np.float32) for t in block_types],
+            chains,
+            numbers,
+            disulfide_pairs_per_pose=disulfides,
+        )
 
-        - ``coords`` is zero-filled with shape
-          ``(n_poses, max_n_blocks * pbt.max_n_atoms, 3)``. This is a
-          loose upper bound rather than the tight packing performed by
-          :meth:`from_block_types_and_coords`, but it matches the common
-          "one block type, fixed size" pattern used by unit tests.
-        - ``block_coord_offset`` is the trivial ``i * max_n_atoms`` grid
-          so that callers writing into ``coords[p, offset : offset + n]``
-          produce valid data without re-deriving offsets.
-        - ``block_type_ind`` is all ``-1`` (all padding).
-        - ``inter_residue_connections`` is all ``-1``.
-        - ``inter_block_bondsep`` is all ``MAX_SIG_BOND_SEPARATION`` with
-          zero on the self-diagonal.
-        - ``pdb_info`` is a matching-shape empty ``PDBInfo``.
+    @classmethod
+    def from_poses(cls, pose_stacks: Sequence[Any]) -> Any:
+        """Concatenate pose stacks of different sizes into one padded stack.
+
+        The counterpart of upstream's ``PoseStackBuilder.from_poses``. The
+        inputs may hold different palettes of one parameter database, as a
+        protein and a structure with a metal site do; the stack takes their
+        union (:func:`~jtmol.pose.packed_block_types.union_palette`). Poses
+        keep their own topology: padding blocks get type ``-1``, padding atoms
+        sit at the origin and padding connections stay unconnected, so no
+        energy term sees them.
         """
         import jax.numpy as jnp
 
-        from jtmol.pose.pose_stack import PoseStack
         from jtmol.pose.pdb_info import PDBInfo
+        from jtmol.pose.pose_stack import PoseStack
 
-        max_n_atoms_per_block = int(_pbt_attr(pbt, "max_n_atoms", 0) or 0)
-        if max_n_atoms_per_block == 0:
-            n_atoms_per_bt = _pbt_attr(pbt, "n_atoms")
-            if n_atoms_per_bt is not None:
-                n_atoms_per_bt = np.asarray(n_atoms_per_bt)
-                if n_atoms_per_bt.size > 0:
-                    max_n_atoms_per_block = int(n_atoms_per_bt.max())
-        max_n_conn = max(int(_pbt_attr(pbt, "max_n_conn", 2) or 2), 2)
+        from jtmol.pose.packed_block_types import union_palette
 
-        max_n_atoms_per_pose = max_n_blocks * max(max_n_atoms_per_block, 1)
+        pbt, new_type = union_palette([ps.packed_block_types for ps in pose_stacks])
 
-        coords = np.zeros((n_poses, max_n_atoms_per_pose, 3), dtype=np.float32)
+        fields = [
+            tuple(
+                np.asarray(getattr(ps, name))
+                for name in (
+                    "coords",
+                    "block_type_ind",
+                    "block_coord_offset",
+                    "inter_residue_connections",
+                    "inter_block_bondsep",
+                )
+            )
+            for ps in pose_stacks
+        ]
+        n_poses = sum(f[0].shape[0] for f in fields)
+        n_atoms = max(f[0].shape[1] for f in fields)
+        n_blocks = max(f[1].shape[1] for f in fields)
+        n_conn = max(f[3].shape[2] for f in fields)
 
-        # Block_coord_offset: i * max_n_atoms grid.
-        block_coord_offset = (
-            np.arange(max_n_blocks, dtype=np.int32)[None, :]
-            * max(max_n_atoms_per_block, 1)
-        )
-        block_coord_offset = np.broadcast_to(
-            block_coord_offset, (n_poses, max_n_blocks)
-        ).copy()
-
-        block_type_ind = np.full((n_poses, max_n_blocks), -1, dtype=np.int32)
-
-        inter_residue_connections = np.full(
-            (n_poses, max_n_blocks, max_n_conn, 2), -1, dtype=np.int32
-        )
-        inter_block_bondsep = np.full(
-            (n_poses, max_n_blocks, max_n_blocks, max_n_conn, max_n_conn),
+        coords = np.zeros((n_poses, n_atoms, 3), dtype=np.float32)
+        block_type_ind = np.full((n_poses, n_blocks), -1, dtype=np.int32)
+        block_coord_offset = np.zeros((n_poses, n_blocks), dtype=np.int32)
+        connections = np.full((n_poses, n_blocks, n_conn, 2), -1, dtype=np.int32)
+        bondsep = np.full(
+            (n_poses, n_blocks, n_blocks, n_conn, n_conn),
             MAX_SIG_BOND_SEPARATION,
             dtype=np.int32,
         )
-        if max_n_blocks > 0:
-            diag_idx = np.arange(max_n_blocks)
-            inter_block_bondsep[:, diag_idx, diag_idx, :, :] = 0
+        row = 0
+        for (xyz, bti, bco, irc, ibs), remap in zip(fields, new_type):
+            p, a, b, c = xyz.shape[0], xyz.shape[1], bti.shape[1], irc.shape[2]
+            rows = slice(row, row + p)
+            coords[rows, :a] = xyz
+            block_type_ind[rows, :b] = np.where(bti >= 0, remap[np.maximum(bti, 0)], -1)
+            block_coord_offset[rows, :b] = bco
+            connections[rows, :b, :c] = irc
+            bondsep[rows, :b, :b, :c, :c] = ibs
+            row += p
 
-        pdb_info = PDBInfo.empty(n_poses, max_n_blocks)
-
-        block_coord_offset_j = jnp.asarray(block_coord_offset, dtype=jnp.int32)
+        # Chain ids and labels are carried when every input has them.
+        chain_id = None
+        if all(ps.chain_id is not None for ps in pose_stacks):
+            chain_id = np.full((n_poses, n_blocks), -1, dtype=np.int32)
+        pdb_info = None
+        if chain_id is not None and all(ps.pdb_info is not None for ps in pose_stacks):
+            pdb_info = PDBInfo.default(block_type_ind, chain_id, n_atoms)
+        row = 0
+        for ps in pose_stacks:
+            p, b = ps.block_type_ind.shape
+            rows = slice(row, row + p)
+            row += p
+            if chain_id is not None:
+                chain_id[rows, :b] = np.asarray(ps.chain_id)
+            if pdb_info is not None:
+                for name, value in attrs.asdict(ps.pdb_info, recurse=False).items():
+                    getattr(pdb_info, name)[rows, : value.shape[1]] = value
 
         return PoseStack(
             packed_block_types=pbt,
-            coords=jnp.asarray(coords, dtype=jnp.float32),
-            block_coord_offset=block_coord_offset_j,
-            block_coord_offset64=block_coord_offset_j.astype(jnp.int64),
-            inter_residue_connections=jnp.asarray(
-                inter_residue_connections, dtype=jnp.int32
-            ),
-            inter_block_bondsep=jnp.asarray(inter_block_bondsep, dtype=jnp.int32),
-            block_type_ind=jnp.asarray(block_type_ind, dtype=jnp.int32),
+            coords=jnp.asarray(coords),
+            block_coord_offset=jnp.asarray(block_coord_offset),
+            block_coord_offset64=jnp.asarray(block_coord_offset, dtype=jnp.int64),
+            inter_residue_connections=jnp.asarray(connections),
+            inter_block_bondsep=jnp.asarray(bondsep),
+            block_type_ind=jnp.asarray(block_type_ind),
             pdb_info=pdb_info,
+            chain_id=None if chain_id is None else jnp.asarray(chain_id),
         )
 
 

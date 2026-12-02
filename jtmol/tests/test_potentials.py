@@ -1,98 +1,35 @@
 """Numerical unit tests for the jtmol pure-JAX potentials.
 
 These tests target the pure functional potentials and shared math
-primitives delivered by the parallel porting agents:
+primitives:
 
-* ``jtmol.score.ljlk.potentials`` — LJ (attractive/repulsive split,
+* ``jtmol.score.ljlk.potentials`` - LJ (attractive/repulsive split,
   shift + fade) and LK isotropic desolvation.
-* ``jtmol.score.elec.potentials`` — sigmoidal-dielectric Coulomb with
+* ``jtmol.score.elec.potentials`` - sigmoidal-dielectric Coulomb with
   short- and long-range cubic Hermite fades.
-* ``jtmol.score.hbond.potentials`` — (imported but not exercised
+* ``jtmol.score.hbond.potentials`` - (imported but not exercised
   numerically here beyond the primitive geom/polynomial helpers it
   relies on).
-* ``jtmol.score.common`` — count-pair connectivity weight, cubic
+* ``jtmol.score.common`` - count-pair connectivity weight, cubic
   Hermite interpolation, bounded polynomial evaluation, and vector
   geometry helpers (dihedral angle).
 
-The tests are defensive: every test first ``pytest.importorskip``s the
-module(s) it needs, so if a parallel agent did not ship their module,
-only the tests for that module are skipped. Nothing hard-imports at
-module level.
+Every test imports the module(s) it needs in its own body, so a module
+that cannot be imported fails only the tests for that module. Nothing
+under ``jtmol.score`` is imported at module level.
 
 The tests exercise shape/sign behaviour only, not exact numerical
-parity with upstream ``tmol`` — that is covered elsewhere. The goal is
-to catch regressions like sign flips, broken cutoffs, and NaN leaks
-through ``jax.grad``.
+parity with upstream ``tmol``. They catch sign flips, broken cutoffs,
+and NaN leaks through ``jax.grad``.
 """
 
 from __future__ import annotations
 
-import importlib
-import importlib.util
 import math
-import sys
 
 import jax
 import jax.numpy as jnp
 import pytest
-
-
-def _import_or_skip(modname: str):
-    """Import ``modname`` directly, even if the parent package ``__init__``
-    is broken because a *different* parallel agent hasn't landed yet.
-
-    Wraps :func:`pytest.importorskip` but first tries a file-based
-    submodule load: if the target ``.py`` exists on disk we import it
-    through :func:`importlib.util.spec_from_file_location`, which
-    bypasses the parent package ``__init__.py``. That way a test for
-    ``jtmol.score.ljlk.potentials`` still runs even if the sibling
-    ``ljlk_energy_term`` (owned by a different parallel agent) isn't
-    yet in place.
-
-    Missing target modules (module file doesn't exist on disk at all)
-    still produce a clean ``Skipped`` via ``pytest.importorskip``.
-    """
-    # Fast path: normal import succeeds (package is fully in place).
-    if modname in sys.modules:
-        return sys.modules[modname]
-    try:
-        return importlib.import_module(modname)
-    except ImportError:
-        pass
-
-    # Slow path: locate the file on disk under jtmol/... and load it
-    # directly. We walk from ``jtmol`` (the top-level package this
-    # repo owns) upward from this test file's location, so the test
-    # works whether run from the repo root or elsewhere.
-    import pathlib
-    here = pathlib.Path(__file__).resolve()
-    # ``here`` is .../jtmol/tests/test_potentials.py; the jtmol
-    # package root is two parents up.
-    pkg_root = here.parent.parent
-    # ``modname`` starts with ``jtmol.`` — strip that prefix and turn
-    # the remainder into a file path.
-    parts = modname.split(".")
-    if parts[0] != pkg_root.name:
-        return pytest.importorskip(modname)
-    rel = parts[1:]
-    candidate = pkg_root.joinpath(*rel).with_suffix(".py")
-    if not candidate.exists():
-        # Fall back to importorskip -- yields a proper skip.
-        return pytest.importorskip(modname)
-
-    spec = importlib.util.spec_from_file_location(modname, str(candidate))
-    if spec is None or spec.loader is None:
-        return pytest.importorskip(modname)
-    mod = importlib.util.module_from_spec(spec)
-    sys.modules[modname] = mod
-    try:
-        spec.loader.exec_module(mod)
-    except ImportError:
-        # Internal import inside the target module itself failed —
-        # the target *is* delivered but a dep isn't. Treat as a skip.
-        sys.modules.pop(modname, None)
-        pytest.skip(f"could not load {modname}: dependencies not ready")
-    return mod
 
 
 # --------------------------------------------------------------------- #
@@ -100,18 +37,20 @@ def _import_or_skip(modname: str):
 # --------------------------------------------------------------------- #
 
 
-def _make_lj_type_params(lj_radius=1.9, lj_wdepth=0.1,
-                        lk_volume=10.0, lk_dgfree=5.0, lk_lambda=3.5):
+def _make_lj_type_params(
+    lj_radius=1.9, lj_wdepth=0.1, lk_volume=10.0, lk_dgfree=5.0, lk_lambda=3.5
+):
     """Build a duck-typed LJTypeParams stand-in with scalar fields.
 
     ``lj_atr_rep`` / ``lk_isotropic_pair`` just read attributes from
     ``i_params`` / ``j_params`` via ``.lj_radius`` etc., so any object
     with those attributes works (see module docstring in
-    ``jtmol.score.ljlk.potentials``). Using a plain ``SimpleNamespace``
-    keeps us decoupled from ``LJTypeParams`` — if that class ever needs
-    its pytree registration changed, these tests still run.
+    ``jtmol.score.ljlk.potentials``). A plain ``SimpleNamespace``
+    keeps these tests independent of ``LJTypeParams`` and its pytree
+    registration.
     """
     from types import SimpleNamespace
+
     return SimpleNamespace(
         lj_radius=jnp.asarray(lj_radius, dtype=jnp.float32),
         lj_wdepth=jnp.asarray(lj_wdepth, dtype=jnp.float32),
@@ -122,14 +61,20 @@ def _make_lj_type_params(lj_radius=1.9, lj_wdepth=0.1,
         lk_volume=jnp.asarray(lk_volume, dtype=jnp.float32),
         lk_dgfree=jnp.asarray(lk_dgfree, dtype=jnp.float32),
         lk_lambda=jnp.asarray(lk_lambda, dtype=jnp.float32),
+        is_carbon_lk=jnp.asarray(False),
     )
 
 
-def _make_ljlk_global(lj_hbond_dis=3.0, lj_hbond_OH_donor_dis=2.6,
-                      lj_hbond_hdis=1.75, max_dis=6.0,
-                      lj_dlin_sigma_factor=0.6):
+def _make_ljlk_global(
+    lj_hbond_dis=3.0,
+    lj_hbond_OH_donor_dis=2.6,
+    lj_hbond_hdis=1.75,
+    max_dis=6.0,
+    lj_dlin_sigma_factor=0.6,
+):
     """Duck-typed LJLKGlobal with the sigma-override + cutoff scalars."""
     from types import SimpleNamespace
+
     return SimpleNamespace(
         lj_hbond_dis=jnp.float32(lj_hbond_dis),
         lj_hbond_OH_donor_dis=jnp.float32(lj_hbond_OH_donor_dis),
@@ -142,6 +87,7 @@ def _make_ljlk_global(lj_hbond_dis=3.0, lj_hbond_OH_donor_dis=2.6,
 def _make_elec_global(D=80.0, D0=6.0, S=0.36, min_dis=1.6, max_dis=5.5):
     """Duck-typed ElecGlobalParams. Defaults are close to beta_nov2016."""
     from types import SimpleNamespace
+
     return SimpleNamespace(
         D=jnp.float32(D),
         D0=jnp.float32(D0),
@@ -163,14 +109,14 @@ _PATH_LENGTH_FULL = jnp.int32(5)
 
 def test_lj_attractive_at_4A():
     """At dist=4 A, sigma=3.8, epsilon=0.1: the attractive channel should
-    be negative (we're past the well but still inside the fade onset).
+    be negative (past the well but still inside the fade onset).
 
-    At 4.0 A we are below cpoly_dmin (=4.5 A since sigma <= 4.5) so we
-    sit on the bare vdW curve: ``V = eps * (sd^12 - 2 sd^6)`` with
-    ``sd = 3.8/4``. That numerically gives roughly -0.093 kcal/mol —
+    4.0 A is below cpoly_dmin (=4.5 A since sigma <= 4.5), so the pair
+    sits on the bare vdW curve: ``V = eps * (sd^12 - 2 sd^6)`` with
+    ``sd = 3.8/4``. That numerically gives roughly -0.093 kcal/mol -
     well within the negative half plane.
     """
-    ljlk = _import_or_skip("jtmol.score.ljlk.potentials")
+    import jtmol.score.ljlk.potentials as ljlk
 
     i = _make_lj_type_params(lj_radius=1.9, lj_wdepth=0.1)
     j = _make_lj_type_params(lj_radius=1.9, lj_wdepth=0.1)
@@ -189,7 +135,7 @@ def test_lj_attractive_at_4A():
 
 def test_lj_zero_beyond_cutoff():
     """Past ``cpoly_dmax = 6.0 A``: both channels must return exactly 0."""
-    ljlk = _import_or_skip("jtmol.score.ljlk.potentials")
+    import jtmol.score.ljlk.potentials as ljlk
 
     i = _make_lj_type_params(lj_radius=1.9, lj_wdepth=0.1)
     j = _make_lj_type_params(lj_radius=1.9, lj_wdepth=0.1)
@@ -205,12 +151,12 @@ def test_lj_zero_beyond_cutoff():
 def test_lj_repulsive_below_sigma():
     """Inside sigma the atoms clash and Vrep must go positive.
 
-    With sigma=3.8 and dist=2 A we are *below* ``d_lin = 0.6*sigma = 2.28``
+    With sigma=3.8, dist=2 A is *below* ``d_lin = 0.6*sigma = 2.28``
     so the potential is linearly extrapolated from ``d_lin``; the
     attractive portion is clamped at ``-epsilon`` and the rest is piled
-    into ``Vrep``. Numerically Vrep ~ 100 kcal/mol — solidly positive.
+    into ``Vrep``. Numerically Vrep ~ 100 kcal/mol - solidly positive.
     """
-    ljlk = _import_or_skip("jtmol.score.ljlk.potentials")
+    import jtmol.score.ljlk.potentials as ljlk
 
     i = _make_lj_type_params(lj_radius=1.9, lj_wdepth=0.1)
     j = _make_lj_type_params(lj_radius=1.9, lj_wdepth=0.1)
@@ -228,11 +174,11 @@ def test_lj_differentiable():
     """``jax.grad`` through the LJ call must produce finite numbers.
 
     Branch-free constructs in :func:`lj_atr_rep` are what make the
-    function grad-safe; this test guards against a regression where a
-    ``jnp.where`` cascade accidentally leaks NaN through the unused
+    function grad-safe; the test fails when a
+    ``jnp.where`` cascade leaks NaN through the unused
     branch (e.g. ``0 * inf``).
     """
-    ljlk = _import_or_skip("jtmol.score.ljlk.potentials")
+    import jtmol.score.ljlk.potentials as ljlk
 
     i = _make_lj_type_params(lj_radius=1.9, lj_wdepth=0.1)
     j = _make_lj_type_params(lj_radius=1.9, lj_wdepth=0.1)
@@ -243,7 +189,7 @@ def test_lj_differentiable():
         return Vatr + Vrep
 
     # Sample dist at several distinct regions: hard wall, well, fade,
-    # beyond cutoff — grad should be finite for all of them.
+    # beyond cutoff - grad should be finite for all of them.
     for d_val in [1.5, 2.5, 3.8, 4.8, 5.9, 6.5]:
         g = jax.grad(f)(jnp.float32(d_val))
         assert g.shape == ()
@@ -258,14 +204,16 @@ def test_lk_isotropic_negative():
     and dist=3.5 A (well inside ``d_min = 0.89*sigma = 3.38`` cutoff,
     before the far fade starts at 4.5). Each one-sided contribution is
     ``-vol * dg / (2 pi^1.5 lam) / d^2 * exp(-z^2)`` which is negative
-    for positive ``dg`` — so the sum is strongly negative.
+    for positive ``dg`` - so the sum is strongly negative.
     """
-    ljlk = _import_or_skip("jtmol.score.ljlk.potentials")
+    import jtmol.score.ljlk.potentials as ljlk
 
-    i = _make_lj_type_params(lj_radius=1.9, lj_wdepth=0.1,
-                             lk_volume=10.0, lk_dgfree=5.0, lk_lambda=3.5)
-    j = _make_lj_type_params(lj_radius=1.9, lj_wdepth=0.1,
-                             lk_volume=10.0, lk_dgfree=5.0, lk_lambda=3.5)
+    i = _make_lj_type_params(
+        lj_radius=1.9, lj_wdepth=0.1, lk_volume=10.0, lk_dgfree=5.0, lk_lambda=3.5
+    )
+    j = _make_lj_type_params(
+        lj_radius=1.9, lj_wdepth=0.1, lk_volume=10.0, lk_dgfree=5.0, lk_lambda=3.5
+    )
     gp = _make_ljlk_global()
 
     dist = jnp.float32(3.5)
@@ -273,7 +221,7 @@ def test_lk_isotropic_negative():
     assert V.shape == ()
     assert float(V) < 0.0
 
-    # Also check the cutoff: at 7 A (beyond cpoly_far_dmax=6) we get 0.
+    # Also check the cutoff: at 7 A (beyond cpoly_far_dmax=6) the energy is 0.
     V_far = ljlk.lk_isotropic_pair(jnp.float32(7.0), _PATH_LENGTH_FULL, i, j, gp)
     assert float(V_far) == pytest.approx(0.0, abs=1e-6)
 
@@ -289,11 +237,11 @@ def test_elec_sign():
 
     At dist=4 A with the beta_nov2016 globals (``max_dis=5.5`` so the
     Coulombic region is ``[1.85, 4.5)``), the function is strictly the
-    sigmoidal-dielectric Coulomb minus the baseline shift — sign
+    sigmoidal-dielectric Coulomb minus the baseline shift - sign
     follows ``e_i * e_j`` up to the positive (C1 / (d eps(d)) - C2)
     term, which is positive inside the Coulombic shell.
     """
-    elec = _import_or_skip("jtmol.score.elec.potentials")
+    import jtmol.score.elec.potentials as elec
 
     gp = _make_elec_global()
 
@@ -311,8 +259,7 @@ def test_elec_sign():
     assert float(E_opp) == pytest.approx(-float(E_same), rel=1e-5)
 
     # Beyond max_dis, energy is zero regardless of sign.
-    E_far = elec.elec_pair(jnp.float32(7.0), jnp.float32(+1.0),
-                           jnp.float32(-1.0), path, gp)
+    E_far = elec.elec_pair(jnp.float32(7.0), jnp.float32(+1.0), jnp.float32(-1.0), path, gp)
     assert float(E_far) == pytest.approx(0.0, abs=1e-6)
 
 
@@ -325,11 +272,11 @@ def test_dihedral_zero():
     """Dihedral angle on canonical inputs:
 
     1. Co-linear: undefined in general. JAX's ``atan2(0, 0)`` returns 0
-       rather than NaN, so we accept either.
+       rather than NaN, so either is accepted.
     2. Trans conformation (planar, opposite sides of b-c): returns ±π.
     3. Cis conformation (planar, same side): returns 0.
     """
-    geom = _import_or_skip("jtmol.score.common.geom")
+    import jtmol.score.common.geom as geom
 
     # --- case 1: co-linear ---
     a = jnp.asarray([0.0, 0.0, 0.0])
@@ -338,7 +285,7 @@ def test_dihedral_zero():
     d = jnp.asarray([3.0, 0.0, 0.0])
     phi = geom.dihedral_angle(a, b, c, d)
     assert phi.shape == ()
-    # Allow either 0 or NaN — both are legitimate for a degenerate geometry.
+    # Allow either 0 or NaN - both are legitimate for a degenerate geometry.
     assert jnp.isnan(phi) or float(phi) == pytest.approx(0.0, abs=1e-5)
 
     # --- case 2: trans ---
@@ -365,9 +312,9 @@ def test_dihedral_zero():
 
 def test_bound_poly_clamping():
     """``bound_poly`` clamps below xlo to ylo and above xhi to yhi."""
-    poly_mod = _import_or_skip("jtmol.score.common.polynomial")
+    import jtmol.score.common.polynomial as poly_mod
 
-    # Coefficients in descending order for ``f(x) = x^2 + 1`` — over the
+    # Coefficients in descending order for ``f(x) = x^2 + 1`` - over the
     # support [0, 2], it ranges from 1 to 5.
     coeffs = jnp.asarray([1.0, 0.0, 1.0])
     xrange = (jnp.float32(0.0), jnp.float32(2.0))
@@ -406,9 +353,9 @@ def test_cubic_hermite_endpoints():
     """At the endpoints, ``interpolate`` must reproduce ``(y0, y1)`` and
     ``jax.grad`` must reproduce ``(dy0, dy1)``.
 
-    This guards against a regression in the ``dp0 = dy0 * dx`` rescale.
+    This tests the ``dp0 = dy0 * dx`` rescale.
     """
-    ch = _import_or_skip("jtmol.score.common.cubic_hermite_polynomial")
+    import jtmol.score.common.cubic_hermite_polynomial as ch
 
     x0 = jnp.float32(1.0)
     y0 = jnp.float32(2.0)
@@ -459,7 +406,7 @@ def test_connectivity_weight():
 
     Sampled here for 0..5, and 10 for a far-apart pair.
     """
-    cp = _import_or_skip("jtmol.score.common.count_pair")
+    import jtmol.score.common.count_pair as cp
 
     bpls = jnp.asarray([0, 1, 2, 3, 4, 5, 10], dtype=jnp.int32)
     w = cp.connectivity_weight(bpls)

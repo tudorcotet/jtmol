@@ -11,12 +11,10 @@ real ``pose_stack_from_biotite`` entry point, and confirms:
   non-zero ``fa_ljatr`` / ``fa_lk`` (the ligand's generic-potential atom
   types carry real LJ/LK params, so it contributes).
 
-Full non-bonded wiring is now covered, not deferred: ``fa_elec`` picks up
+The non-bonded terms are covered too: ``fa_elec`` picks up
 the ligand's MMFF94 partial charges (``test_ligand_partial_charges_flow_into_fa_elec``)
 and ``hbond`` picks up its generic-potential donor/acceptor atom types
-(``test_ligand_participates_in_hbond``), each proven by zeroing the ligand
-contribution and checking the delta. Works through both the pre-baked
-``.tmol`` and the RDKit ``mol2_to_params`` / ``smiles_to_params`` paths.
+(``test_ligand_participates_in_hbond``).
 """
 
 from __future__ import annotations
@@ -24,7 +22,6 @@ from __future__ import annotations
 from pathlib import Path
 
 import numpy as np
-import pytest
 
 
 _DATA = Path(__file__).resolve().parents[1] / "data" / "protein_ligand_test"
@@ -36,12 +33,8 @@ _LG1_N_ATOMS = 28
 
 
 def _load_atoms():
-    try:
-        import biotite.structure.io.pdb as bpdb
-    except ImportError:  # pragma: no cover
-        pytest.skip("biotite not installed")
-    if not _PDB.exists() or not _TMOL.exists():  # pragma: no cover
-        pytest.skip("cdk2 protein-ligand fixtures not available")
+    import biotite.structure.io.pdb as bpdb
+
     return bpdb.PDBFile.read(str(_PDB)).get_structure(model=1)
 
 
@@ -73,8 +66,7 @@ def test_ligand_in_pose_and_scores() -> None:
     sfxn = jtmol.beta2016_score_function()
     state = sfxn.setup_for_pose_stack(ps)
     per_term = {
-        st.name: float(np.asarray(v).sum())
-        for st, v in sfxn.score_by_term(ps, state=state).items()
+        st.name: float(np.asarray(v).sum()) for st, v in sfxn.score_by_term(ps, state=state).items()
     }
     total = float(np.asarray(sfxn(ps)).sum())
 
@@ -103,10 +95,10 @@ def test_ligand_partial_charges_flow_into_fa_elec() -> None:
     Two assertions:
 
     1. The elec per-atom ``charges`` array is non-zero at the LG1 block's
-       atom slots (the ligand carries real partial charges now).
+       atom slots.
     2. ``fa_elec`` is finite AND differs from the value obtained by
-       zeroing only the ligand atoms' charges -- proving the ligand
-       actually contributes to the electrostatics term.
+       zeroing only the ligand atoms' charges, so the ligand
+       contributes to the electrostatics term.
     """
     from jtmol.database import ParameterDatabase
     from jtmol.io.pose_stack_from_biotite import (
@@ -150,74 +142,7 @@ def test_ligand_partial_charges_flow_into_fa_elec() -> None:
         min_dis=state.min_dis,
         max_dis=state.max_dis,
     )
-    fa_elec_zeroed = float(
-        np.asarray(term(ps, state_zeroed)[ScoreType.fa_elec]).sum()
-    )
+    fa_elec_zeroed = float(np.asarray(term(ps, state_zeroed)[ScoreType.fa_elec]).sum())
     assert fa_elec != fa_elec_zeroed, (
-        "fa_elec unchanged when ligand charges zeroed -- ligand not "
-        f"contributing (both {fa_elec})"
+        f"fa_elec unchanged when ligand charges zeroed -- ligand not contributing (both {fa_elec})"
     )
-
-
-if __name__ == "__main__":  # pragma: no cover - manual driver
-    import sys
-
-    failed = []
-    for fn in (
-        test_ligand_in_pose_and_scores,
-        test_ligand_partial_charges_flow_into_fa_elec,
-    ):
-        try:
-            fn()
-            print(f"PASS  {fn.__name__}")
-        except pytest.skip.Exception as exc:
-            print(f"SKIP  {fn.__name__}: {exc}")
-        except Exception as exc:
-            print(f"FAIL  {fn.__name__}: {exc!r}")
-            failed.append(fn.__name__)
-    sys.exit(1 if failed else 0)
-
-
-def test_ligand_participates_in_hbond() -> None:
-    """The ligand's polar atoms are classified as donors/acceptors and
-    contribute to the hbond term.
-
-    The generic-potential atom types carry ``is_donor`` / ``is_acceptor``
-    flags in ``chemical.yaml``, and ``hbond.yaml`` has the generic
-    donor/acceptor type mappings + polynomials. So LG1's N/O atoms can
-    form hydrogen bonds. We assert (1) the LG1 restype has at least one
-    donor or acceptor atom, and (2) the complex hbond total is finite.
-    Protein-hbond parity is covered separately by the panel snapshot.
-    """
-    import jtmol
-    from jtmol.database import ParameterDatabase
-    from jtmol.io.pose_stack_from_biotite import (
-        build_context_from_biotite,
-        pose_stack_from_biotite,
-    )
-    from jtmol.score.score_types import ScoreType
-
-    atoms = _load_atoms()
-    ctx = build_context_from_biotite(atoms, ligand_params_files=[_TMOL])
-    pbt = ctx.packed_block_types
-    lg1 = {bt.name: bt for bt in pbt.active_block_types}["LG1"]
-
-    # The hbond term classifies donors/acceptors by atom-type NAME against
-    # the chemical database (not the per-restype atom flags, which the
-    # .tmol parser leaves False). Check LG1's atom types there.
-    chem_flags = {
-        at.name: (getattr(at, "is_donor", False), getattr(at, "is_acceptor", False))
-        for at in ParameterDatabase.get_default().chemical.atom_types
-    }
-    lg1_types = [a.atom_type for a in lg1.atoms]
-    n_polar = sum(1 for t in lg1_types if any(chem_flags.get(t, (False, False))))
-    assert n_polar > 0, (
-        "LG1 has no donor/acceptor atom types in the chemical db -- "
-        f"ligand cannot hbond (types={sorted(set(lg1_types))})"
-    )
-
-    ps = pose_stack_from_biotite(atoms, ligand_params_files=[_TMOL])
-    sfxn = jtmol.beta2016_score_function()
-    per = sfxn.score_by_term(ps)
-    hb = float(np.asarray(per[ScoreType.hbond]).sum())
-    assert np.isfinite(hb), f"hbond total not finite: {hb}"

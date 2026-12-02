@@ -11,7 +11,7 @@ Compares the two ``LJLKEnergyTerm`` evaluation paths:
 For 1UBQ (1228 real atoms / 1231 slots, 6 A cutoff) the two paths
 should agree within float32 roundoff; the cell-list pays back its
 setup cost inside the pair loop by avoiding the ``O(N^2)`` pair
-tensors. Larger systems (~5000 atoms) benefit more — the dense tensors
+tensors. Larger systems (~5000 atoms) benefit more - the dense tensors
 dominate GPU memory long before arithmetic becomes the bottleneck.
 
 Run it:
@@ -33,17 +33,11 @@ import jax
 import jax.numpy as jnp
 
 
-DEFAULT_PDB = (
-    Path(__file__).resolve().parent.parent
-    / "jtmol"
-    / "tests"
-    / "data"
-    / "1ubq.pdb"
-)
-INPUT_PDB = Path(os.environ.get("TMOL_JAX_PDB", str(DEFAULT_PDB)))
-CUTOFF = float(os.environ.get("TMOL_JAX_CUTOFF", "6.0"))
-N_WARM = int(os.environ.get("TMOL_JAX_WARM", "3"))
-N_BENCH = int(os.environ.get("TMOL_JAX_BENCH", "20"))
+DEFAULT_PDB = Path(__file__).resolve().parent.parent / "jtmol" / "tests" / "data" / "1ubq.pdb"
+INPUT_PDB = Path(os.environ.get("JTMOL_PDB", str(DEFAULT_PDB)))
+CUTOFF = float(os.environ.get("JTMOL_CUTOFF", "6.0"))
+N_WARM = int(os.environ.get("JTMOL_WARM", "3"))
+N_BENCH = int(os.environ.get("JTMOL_BENCH", "20"))
 
 
 def _banner(title: str) -> None:
@@ -114,9 +108,9 @@ def main() -> int:
     print(f"score call (median):  {med:8.2f} ms  (min {mn:6.2f} ms)")
 
     grad_dense = jax.jit(
-        jax.grad(lambda c: sum(
-            v.sum() for v in t_dense(ps, state_dense, coords_override=c).values()
-        ))
+        jax.grad(
+            lambda c: sum(v.sum() for v in t_dense(ps, state_dense, coords_override=c).values())
+        )
     )
     med_g, mn_g = _time_call(lambda: grad_dense(ps.coords), N_WARM, N_BENCH)
     print(f"grad call  (median):  {med_g:8.2f} ms  (min {mn_g:6.2f} ms)")
@@ -129,9 +123,7 @@ def main() -> int:
 
     # --- Cell-list path ------------------------------------------------
     _banner(f"Cell-list path  (use_neighbor_list=True, cutoff={CUTOFF})")
-    t_nbr = LJLKEnergyTerm(
-        param_db=db, use_neighbor_list=True, neighbor_list_cutoff=CUTOFF
-    )
+    t_nbr = LJLKEnergyTerm(param_db=db, use_neighbor_list=True, neighbor_list_cutoff=CUTOFF)
     t0 = time.perf_counter()
     state_nbr = t_nbr.setup_for_pose_stack(ps)
     setup_nbr_ms = (time.perf_counter() - t0) * 1e3
@@ -139,8 +131,9 @@ def main() -> int:
     valid_nbrs = int(jnp.sum(state_nbr.neighbor_mask))
     print(f"setup_for_pose_stack: {setup_nbr_ms:8.2f} ms")
     print(f"max neighbours/atom:  {max_nbr}")
-    print(f"true neighbour pairs: {valid_nbrs:,}  "
-          f"(dense half-list would have {N*(N-1)//2:,})")
+    print(
+        f"true neighbour pairs: {valid_nbrs:,}  (dense half-list would have {N * (N - 1) // 2:,})"
+    )
     print(f"term state memory:    {_fmt_bytes(_state_bytes(state_nbr))}")
 
     fn_nbr = jax.jit(lambda c: t_nbr(ps, state_nbr, coords_override=c))
@@ -148,9 +141,7 @@ def main() -> int:
     print(f"score call (median):  {med:8.2f} ms  (min {mn:6.2f} ms)")
 
     grad_nbr = jax.jit(
-        jax.grad(lambda c: sum(
-            v.sum() for v in t_nbr(ps, state_nbr, coords_override=c).values()
-        ))
+        jax.grad(lambda c: sum(v.sum() for v in t_nbr(ps, state_nbr, coords_override=c).values()))
     )
     med_g, mn_g = _time_call(lambda: grad_nbr(ps.coords), N_WARM, N_BENCH)
     print(f"grad call  (median):  {med_g:8.2f} ms  (min {mn_g:6.2f} ms)")
@@ -166,17 +157,21 @@ def main() -> int:
         abs_diff = float(jnp.abs(d - n).max())
         denom = max(float(jnp.abs(d).max()), 1e-6)
         rel_diff = abs_diff / denom
-        print(f"  {key!s:<22}  dense={float(d[0]):+12.4f}  "
-              f"cell-list={float(n[0]):+12.4f}  "
-              f"|d|={abs_diff:9.2e}  rel={rel_diff:9.2e}")
+        print(
+            f"  {key!s:<22}  dense={float(d[0]):+12.4f}  "
+            f"cell-list={float(n[0]):+12.4f}  "
+            f"|d|={abs_diff:9.2e}  rel={rel_diff:9.2e}"
+        )
 
     # --- Intermediate tensor footprint --------------------------------
     _banner("Intermediate pair-tensor footprint (per score call)")
     dense_pair_bytes = P * N * N * 4  # one float32 [P, N, N] tensor
     nbr_pair_bytes = P * N * max_nbr * 4
     print(f"dense  [P, N, N]  float32 = {_fmt_bytes(dense_pair_bytes)}")
-    print(f"nbrlst [P, N, k]  float32 = {_fmt_bytes(nbr_pair_bytes)} "
-          f"({dense_pair_bytes / max(nbr_pair_bytes, 1):.1f}x smaller)")
+    print(
+        f"nbrlst [P, N, k]  float32 = {_fmt_bytes(nbr_pair_bytes)} "
+        f"({dense_pair_bytes / max(nbr_pair_bytes, 1):.1f}x smaller)"
+    )
 
     return 0
 

@@ -1,108 +1,68 @@
-"""High-level energy minimizers — pure JAX port.
+"""Cartesian and kinematic minimization of a pose stack.
 
-Upstream reference: ``tmol/optimization/minimizers.py`` and
-``tmol/optimization/sfxn_modules.py``. Upstream ties the minimizer to
-``torch.nn.Module`` subclasses whose ``forward()`` method evaluates the
-score function against a set of ``nn.Parameter`` coords / DOFs; the
-optimizer then calls ``.step(closure)`` on them.
+Port of ``tmol/optimization/_minimizers.py`` and ``_sfxn_modules.py``.
 
-In the JAX port we drop the module indirection entirely. A minimizer
-consumes:
+:func:`run_cart_min` minimizes atom coordinates and :func:`run_kin_min`
+minimizes kinematic degrees of freedom (torsions and jumps) along a fold
+forest. Both drive an optimizer, by default
+:class:`~jtmol.optimization.lbfgs_armijo.LBFGS_Armijo`, that treats every pose
+of the stack as its own problem.
 
-* a ``PoseStack`` (immutable pytree; coords live on the pytree leaf
-  ``coords``);
-* a callable ``ScoreFunction`` that returns per-pose energies;
-* optional move maps that mark coords / DOFs as frozen.
+:class:`CartesianMinimizer` and :class:`KinematicMinimizer` are the reusable
+forms. They keep the score function's per-topology setup and its compiled
+energy and gradient between calls, and reuse them when the next pose stack
+has the same topology, which is what makes a relax schedule affordable.
 
-We flatten the parameters to a 1D vector, wrap the energy in a pure
-function ``fn(x) -> scalar``, feed that to :func:`lbfgs_minimize`, and
-unpack the optimized parameters back into a new ``PoseStack``. ``jax.grad``
-handles every derivative; no bespoke autograd code is needed.
+With ``fast=True``, the default, a pose stack is minimized on the
+neighbour-list energy of :mod:`jtmol.optimization.fast_min`, which equals the
+dense one at every point the optimizer evaluates and costs O(N) per call. A
+score function with ``soft_core_rep`` or ``soft_rep`` uses the dense energy.
 
-Two minimization flavours are provided:
+On the neighbour list the default optimizer runs as one compiled program
+(:mod:`jtmol.optimization.lbfgs_compiled`): the energy, its gradient and the
+whole L-BFGS iteration, with no host round trip per evaluation. The program
+takes the topology, the lists, the score weights, the optimizer's tolerances
+and what is free to move as arguments, so one compilation serves every
+structure in a size bucket, every reweighting and every move map. It returns
+to the host only to have a neighbour list built again.
 
-* :func:`run_cart_min` — minimize directly in Cartesian atom-coordinate
-  space. Corresponds to ``CartesianSfxnNetwork`` upstream.
-* :func:`run_kin_min` — minimize in kinematic-DOF space. Builds a
-  ``KinForest`` via :meth:`FoldForest.build_kinforest`, recovers the
-  DOF 9-vector per node via :func:`inverse_kin`, then drives L-BFGS on
-  the flattened DOF tensor. Forward kinematics and energy are composed
-  under ``jax.grad``. Corresponds to ``KinForestSfxnNetwork`` upstream.
+On a CPU each pose of a stack runs in a compiled loop of its own, on a list
+of its own, and the loops run side by side on threads. A pose then ends
+where it ends when it is minimized alone.
 
-:func:`run_min` dispatches between the two based on a ``cartesian`` flag.
-:func:`build_kinforest_network` is a small helper retained for API
-compatibility with callers that used the upstream
-``build_kinforest_network`` contract.
+Any other optimizer class is constructed as
+``optimizer_cls(**optimizer_kwargs)``, plus ``segment_ids`` when it sets
+``supports_segments``, and is run through ``optimizer.minimize(closure, x0)``
+where ``closure(x)`` returns the energies and their gradient.
 """
 
 from __future__ import annotations
 
-from typing import Any, Dict, Optional, Tuple
+import copy
+import os
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
+from typing import Any, Optional
 
+import jax
 import jax.numpy as jnp
+import numpy as np
 
-from jtmol.optimization.lbfgs import lbfgs_minimize
-
-
-# ---------------------------------------------------------------------------
-# Coord <-> flat vector helpers
-# ---------------------------------------------------------------------------
-
-
-def _flat_coord_mask(pose_stack: Any, move_map: Optional[Any]) -> jnp.ndarray:
-    """Resolve the per-atom movable mask into the flat coord layout.
-
-    The caller can pass either:
-
-    * ``None`` — every atom is free.
-    * a ``CartesianMoveMap`` — the ``move_atom`` field is broadcast
-      across the three xyz columns.
-    * a raw ``bool[n_poses, max_n_atoms_per_pose]`` or
-      ``bool[n_poses, max_n_atoms_per_pose, 3]`` array — used directly.
-
-    Returns a flat ``float32`` mask of shape ``(n_poses *
-    max_n_atoms_per_pose * 3,)`` where ``1.0`` marks movable entries and
-    ``0.0`` marks frozen entries. Using floats (not bool) makes the mask
-    directly multiplicable against gradients inside the inner loop.
-    """
-    coords_shape = pose_stack.coords.shape  # [P, A, 3]
-    ones = jnp.ones(coords_shape, dtype=jnp.float32)
-
-    if move_map is None:
-        return ones.reshape(-1)
-
-    # CartesianMoveMap-like
-    move_atom = getattr(move_map, "move_atom", None)
-    if move_atom is not None:
-        ma = jnp.asarray(move_atom, dtype=jnp.float32)  # [P, A]
-        mask = jnp.broadcast_to(ma[..., None], coords_shape)
-        return mask.reshape(-1)
-
-    # Raw mask passed as-is
-    mm = jnp.asarray(move_map, dtype=jnp.float32)
-    if mm.ndim == 2:
-        mm = jnp.broadcast_to(mm[..., None], coords_shape)
-    return mm.reshape(-1)
-
-
-# ---------------------------------------------------------------------------
-# Cartesian minimization
-# ---------------------------------------------------------------------------
+from jtmol import cache
+from jtmol.optimization import lbfgs_compiled
+from jtmol.optimization.lbfgs_armijo import LBFGS_Armijo
 
 
 def _assert_dense_for_minimization(score_function: Any) -> None:
     """Refuse to minimize with a neighbor-list score function.
 
-    The neighbor list is built once from the starting coordinates at setup and
-    never rebuilt as the minimizer moves atoms, so a pair crossing the cutoff
-    mid-trajectory is silently never added/removed -- the energy is not smooth
-    in the frozen neighbor set and the field is non-conservative near the
-    boundary, breaking the Wolfe conditions. Fail loudly rather than return a
-    subtly wrong minimum. (A Verlet skin + max-displacement rebuild trigger is
-    the real fix if NL-minimization is ever wanted; not built until it is.)
+    The neighbor list is built once from the starting coordinates and never
+    rebuilt as the minimizer moves atoms, so a pair that crosses the cutoff
+    is never added or removed. The energy is then not the gradient's
+    potential near the cutoff, which breaks the line search.
     """
-    if any(getattr(t, "use_neighbor_list", False)
-           for t in getattr(score_function, "terms", ())):
+    if any(getattr(t, "use_neighbor_list", False) for t in getattr(score_function, "terms", ())):
         raise ValueError(
             "run_*_min requires a DENSE score function: use_neighbor_list is on "
             "for at least one term, but the neighbor list is frozen at setup and "
@@ -111,353 +71,753 @@ def _assert_dense_for_minimization(score_function: Any) -> None:
         )
 
 
+def _same(a, b) -> bool:
+    return a is b or np.array_equal(a, b)
+
+
+# Compiled code runs outside the interpreter lock, so the loops of the poses
+# of a stack run side by side, one per core this process may run on.
+_POOL = ThreadPoolExecutor(
+    max_workers=len(os.sched_getaffinity(0))
+    if hasattr(os, "sched_getaffinity")
+    else os.cpu_count() or 1
+)
+
+
+def _poses_alone() -> bool:
+    """Whether each pose of a stack is minimized in a loop of its own.
+
+    The poses are independent problems to the optimizer. On a CPU one loop
+    per pose on a thread each uses the cores, which one loop over the stack
+    does not. On an accelerator one loop over the stack is one program on
+    the device.
+    """
+    return jax.default_backend() == "cpu"
+
+
+def _compiled_once(run):
+    """``run`` with each new set of argument shapes compiled by one thread,
+    while the other threads that call it with those shapes wait."""
+    seen, lock = set(), threading.Lock()
+
+    def once(*args):
+        key = tuple(np.shape(leaf) for leaf in jax.tree.leaves(args))
+        if key not in seen:
+            with lock:
+                if key not in seen:
+                    out = run(*args)
+                    seen.add(key)
+                    return out
+        return run(*args)
+
+    return once
+
+
+def _objective(score, to_coords):
+    """The objective of the compiled loop: ``to_coords``, the energy on the
+    neighbour list, and its gradient pulled back to the free parameters.
+
+    ``aux`` is ``(lists, transform)``: the arrays of
+    :meth:`~jtmol.optimization.fast_min.NeighbourListScorer.lists` and those
+    of ``to_coords``, with ``transform["free"]`` marking the parameters that
+    are optimized. A ``score`` for some of the poses takes them as a third
+    argument, and so does its objective.
+    """
+
+    def objective(x, aux, *rows):
+        lists, transform = aux
+        coords, pull_back = jax.vjp(lambda v: to_coords(v, transform), x)
+        energy, grad, stale = score(lists, coords, *rows)
+        return energy, pull_back(grad)[0] * transform["free"], stale
+
+    return objective
+
+
+def _stale_at(out_of_range, to_coords):
+    """Whether the objective of :func:`_objective` is stale at ``x``, from the
+    coordinates alone."""
+    return lambda x, aux: out_of_range(aux[0], to_coords(x, aux[1]))
+
+
+def _renew(lists_at, to_coords):
+    """The ``aux`` of :func:`_objective` built at the pending point ``x``, for
+    :func:`~jtmol.optimization.lbfgs_compiled.make_renewing`. ``base`` is
+    ``(arrays of the list builder, transform)``."""
+
+    def renew(x, x0, base):
+        built, transform = base
+        lists, fits, needs, far = lists_at(to_coords(x, transform), to_coords(x0, transform), built)
+        return (lists, transform), fits, needs, far
+
+    return renew
+
+
+def _cartesian_coords(x, transform):
+    """Padded coordinates ``[K, N, 3]`` from one row of parameters per pose."""
+    return x.reshape(x.shape[0], -1, 3)
+
+
+def _kinematic_coords(x, transform):
+    """Padded coordinates from the degrees of freedom of every node, laid out
+    one row per pose. Fixed degrees of freedom keep their starting value in
+    full precision."""
+    from jtmol.kinematics.operations import _forward_kin_dispatch
+
+    start = transform["dofs"]
+    dofs = x.reshape(-1)[transform["slot"]].reshape(start.shape).astype(start.dtype)
+    hts = _forward_kin_dispatch(
+        transform["forest"], jnp.where(transform["moves"], dofs, start), None,
+        transform["gen_atoms"], transform["gen_valid"],
+    )  # fmt: skip
+    base = transform["coords"]
+    # node 0 is the kinematic root; it has no pose-stack atom
+    flat = base.reshape(-1, 3).at[transform["atom"]].set(hts[1:, 3, :3].astype(base.dtype))
+    return flat.reshape(base.shape)
+
+
+# the coordinates ``scale`` of the way to the pending evaluation of ``state``
+_trial_coords_of = {
+    f: jax.jit(
+        lambda x, d, trial, scale, transform, f=f: f(
+            x + d * (trial * scale.astype(x.dtype))[:, None], transform
+        )
+    )
+    for f in (_cartesian_coords, _kinematic_coords)
+}
+# the coordinates of the first ``n`` atoms of every pose, the real ones
+_real_coords_of = {
+    f: jax.jit(lambda x, transform, n, f=f: f(x, transform)[:, :n], static_argnums=2)
+    for f in _trial_coords_of
+}
+
+
+class _SfxnNetwork:
+    """A score function bound to one pose-stack topology.
+
+    Subclasses map a parameter vector to coordinates. The compiled energy and
+    gradient take the pose's coordinates and the score weights as arguments,
+    so a new conformation or a reweighted score function of the same topology
+    reuses them. Only the set of score types with a nonzero weight is fixed
+    at compile time.
+    """
+
+    def __init__(self, sfxn: Any, pose_stack: Any):
+        self.sfxn = sfxn
+        self._built_for = self._reads(sfxn)
+        self.pose_stack = pose_stack
+        self.fast = True
+        self.list_scorer = None
+        self.parts: list = []  # one network per pose, see minimize_poses
+        self._one_list_per_pose = False
+        self._state = None
+        self._compiled: dict = {}
+
+    @property
+    def state(self):
+        """The dense per-term setup, built when the dense energy is first used."""
+        if self._state is None:
+            self._state = self.sfxn.setup_for_pose_stack(self.pose_stack)
+        return self._state
+
+    @staticmethod
+    def _reads(sfxn: Any) -> tuple:
+        """What the setup and the compiled energy take from ``sfxn`` once: all
+        but the values of its weights."""
+        types = {st for st, w in sfxn.weights.items() if w != 0.0}
+        options = repr(sorted(sfxn.options.items()))
+        return tuple(sfxn.terms), types, options, jax.config.jax_enable_x64
+
+    def _reusable_for(self, sfxn: Any, pose_stack: Any) -> bool:
+        mine = self.pose_stack
+        return (
+            sfxn is self.sfxn
+            and self._reads(sfxn) == self._built_for
+            and pose_stack.packed_block_types is mine.packed_block_types
+            and pose_stack.constraint_set is mine.constraint_set
+            and pose_stack.coords.shape == mine.coords.shape
+            and _same(pose_stack.block_type_ind, mine.block_type_ind)
+            and _same(pose_stack.block_coord_offset, mine.block_coord_offset)
+            and _same(pose_stack.inter_residue_connections, mine.inter_residue_connections)
+            and _same(pose_stack.inter_block_bondsep, mine.inter_block_bondsep)
+        )
+
+    def _coords(self, x, *base):
+        raise NotImplementedError
+
+    def _dense(self, active):
+        pose_stack, state, terms = self.pose_stack, self.state, self.sfxn.terms
+
+        def total(x, weight, *base):
+            coords = self._coords(x, *base)
+            energy = jnp.zeros(coords.shape[0], dtype=coords.dtype)
+            for term, term_state in zip(terms, state.term_states):
+                unweighted = term(pose_stack, term_state, coords_override=coords)
+                for st, value in unweighted.items():
+                    if st in active:
+                        energy = energy + weight[active.index(st)] * value
+            return jnp.sum(energy), energy
+
+        compiled = jax.jit(jax.value_and_grad(total, has_aux=True))
+
+        def value_and_grad(x, *base):
+            weights = self.sfxn.weights
+            weight = np.array([weights[st] for st in active])
+            (_, energy), grad = compiled(x, weight, *base)
+            return energy, grad
+
+        return value_and_grad
+
+    def on_list(self) -> bool:
+        """Whether this stack is minimized on the neighbour list. Builds the
+        list scorer on first use."""
+        from jtmol.nonbonded.full_score import supports
+        from jtmol.optimization.fast_min import NeighbourListScorer
+
+        if not self.fast or self._one_list_per_pose or supports(self.sfxn) is not None:
+            return False
+        if self.list_scorer is None:
+            try:
+                self.list_scorer = NeighbourListScorer(self.pose_stack, self.sfxn)
+            except NotImplementedError:
+                self._one_list_per_pose = True
+        return self.list_scorer is not None
+
+    def value_and_grad(self, x):
+        """Per-pose energies at ``x`` and the gradient of their sum."""
+        from jtmol.optimization.fast_min import through
+
+        active = tuple(sorted(st for st, w in self.sfxn.weights.items() if w != 0.0))
+        # the host scorer keeps one list, which a stack of different structures does not have
+        on_list = self.on_list() and not self.list_scorer.per_pose
+        key = (active, on_list)
+        if key not in self._compiled:
+            self._compiled[key] = (
+                through(self.list_scorer, self._coords) if on_list else self._dense(active)
+            )
+        return self._compiled[key](jnp.asarray(x), *self._base)
+
+    def minimize_on_list(self, optimizer: LBFGS_Armijo):
+        """Minimize from the pose given to ``start`` in the compiled loop.
+
+        Returns the minimized coordinates and leaves the counts, the final
+        energies and the stop flags on ``optimizer``, as its own ``minimize``
+        does.
+        """
+        scorer, to_coords = self.list_scorer, self._to_coords
+        x0, transform = self._program()
+        transform = jax.tree.map(jax.device_put, transform)
+        optimizer._warn_tolerances(x0.dtype)
+        fixed, verbose = optimizer.fixed_iterations, optimizer.verbose
+        record = scorer.record
+
+        def loop(score, out_of_range, score_some=None):
+            some = None
+            if score_some is not None and record is None and scorer.few:
+                some = (scorer.few, _objective(score_some, to_coords))
+            if record is not None:
+                # every evaluation the optimizer uses, for a caller that checks them
+                def observed(lists, coords, score=score):
+                    energy, grad, stale = score(lists, coords)
+                    jax.debug.callback(
+                        lambda c, e, s: s or record.append((np.asarray(c), float(e[0]))),
+                        coords[:, : scorer.scorer.n_atoms], energy, stale, ordered=True,
+                    )  # fmt: skip
+                    return energy, grad, stale
+
+            return lbfgs_compiled.make_run(
+                _objective(score if record is None else observed, to_coords),
+                fixed_iterations=fixed, verbose=verbose,
+                stale_at=_stale_at(out_of_range, to_coords), some=some,
+            )  # fmt: skip
+
+        # a loop that records is made for this run alone
+        made = scorer.derived if record is None else lambda key, build: build(None)
+        history = lbfgs_compiled.history_size_for(optimizer.history_size, optimizer.max_iter)
+        state = lbfgs_compiled.init_state(x0, history, optimizer.lr)
+        opts = lbfgs_compiled.options(
+            x0.dtype, optimizer.max_iter, optimizer.rtol, optimizer.atol, optimizer.gradtol,
+            optimizer.minstep, optimizer.patience,
+        )  # fmt: skip
+        if scorer.in_program():
+            state = self._minimize_in_program(state, opts, transform, loop, made, (fixed, verbose))
+        else:
+            run = made(
+                (to_coords, fixed, verbose),
+                lambda _: _compiled_once(
+                    self._kept(
+                        loop(scorer.score, scorer.out_of_range),
+                        (to_coords, (fixed, verbose), scorer.per_pose),
+                    )
+                ),
+            )
+
+            def refresh(aux, state):
+                scorer.refresh(
+                    lambda scale: _trial_coords_of[to_coords](
+                        state.x, state.d, state.trial, scale, transform
+                    )
+                )
+                return scorer.lists(), transform
+
+            state, _ = lbfgs_compiled.drive(run, state, (scorer.lists(), transform), opts, refresh)
+        optimizer.n_iter, optimizer.func_evals = int(state.n_iter), int(state.func_evals)
+        optimizer.loss = np.asarray(state.loss)
+        optimizer.converged, optimizer.stalled = (
+            np.asarray(state.converged),
+            np.asarray(state.stalled),
+        )
+        if verbose:
+            print(
+                f"  LBFGS_Armijo done: {optimizer.n_iter} iters, {optimizer.func_evals} func evals,"
+                f" E={float(optimizer.loss.sum()):.4f}"
+            )
+        return _real_coords_of[to_coords](state.x, transform, scorer.scorer.n_atoms)
+
+    def _kept(self, run, key):
+        """The compiled loop ``run`` with its trace kept between processes,
+        see :func:`jtmol.cache.stored`. ``key`` is the key the loop is kept
+        under in this process: the form of the coordinates, ``(fixed_iterations,
+        verbose)`` and what the lists of the loop depend on."""
+        scorer, (to_coords, (fixed, verbose), *lists) = self.list_scorer, key
+        engine, in_rows = scorer.scorer._engine, "idx" in scorer.scorer.args[2]["lj"]
+        # A loop that records or prints calls back to the host, and the
+        # kinematic coordinates have static data of the fold forest.
+        plain = to_coords is _cartesian_coords and not verbose and scorer.record is None
+        kind = ("minimise", fixed, lists, in_rows)
+
+        # The loop outlives this structure, so nothing of it is read here but
+        # what the engine shares with all of them.
+        def describe(state, aux, *_):
+            (_, rest_state, *_), *_ = aux[0]
+            return engine.describe(kind, rest_state) if plain else None
+
+        return jax.jit(cache.stored(run, describe))
+
+    def _minimize_in_program(self, state, opts, transform, loop, made, options):
+        """Run the minimization of ``state`` to its end in a program that
+        builds its own neighbour lists.
+
+        The program is compiled for the list lengths on record. It returns
+        early when a list needs more; the record is then raised and the
+        program for the new lengths takes the state over.
+        """
+        scorer, to_coords = self.list_scorer, self._to_coords
+        while True:
+            caps = scorer.caps()
+
+            def build(_, caps=caps):
+                sources = scorer.sources(caps)
+                run = lbfgs_compiled.make_renewing(
+                    [loop(score, stale, some) for score, stale, _, some in sources],
+                    [_renew(lists_at, to_coords) for _, _, lists_at, _ in sources],
+                    np.zeros(len(caps), dtype=np.int32),
+                )
+                return self._kept(run, key)
+
+            key = (to_coords, options, caps, state.x.shape[0] > 1, scorer.few)
+            run = made(key, build)
+            state, fits, needs, renewals = run(state, (scorer.base(), transform), opts)
+            scorer.n_rebuilds += int(np.asarray(renewals).sum())
+            if bool(state.finished):
+                lbfgs_compiled.report_failures(state)
+                return state
+            if bool(fits):
+                raise RuntimeError("a neighbour list is stale at the point it was built for")
+            scorer.grow(np.asarray(needs))
+
+    def splits(self, pose_stack: Any) -> bool:
+        """Whether ``pose_stack`` is minimized through :meth:`minimize_poses`."""
+        from jtmol.nonbonded.full_score import supports
+
+        return (
+            self.fast
+            and pose_stack.coords.shape[0] > 1
+            and _poses_alone()
+            and supports(self.sfxn) is None
+        )
+
+    def minimize_poses(self, pose_stack: Any, optimizer: LBFGS_Armijo):
+        """Minimize each pose of ``pose_stack`` in a compiled loop of its own,
+        the loops side by side on threads.
+
+        Returns the minimized coordinates and leaves the final energies and
+        the stop flags of every pose on ``optimizer``, with the largest
+        iteration and evaluation counts among the poses.
+        """
+        from jtmol.nonbonded.full_score import for_threads
+        from jtmol.optimization.fast_min import pose_scorers
+
+        self.pose_stack = pose_stack
+        n_poses = pose_stack.coords.shape[0]
+        if not self.parts:
+            self.parts = [self._pose(k) for k in range(n_poses)]
+            for part, scorer in zip(self.parts, pose_scorers(pose_stack, self.sfxn)):
+                part.list_scorer = scorer
+
+        def one(k):
+            part, own = self.parts[k], copy.copy(optimizer)
+            part.start(pose_stack[k])
+            return np.asarray(part.minimize_on_list(own)), own
+
+        coords, runs = zip(*_POOL.map(for_threads(one), range(n_poses)))
+        optimizer.n_iter = max(o.n_iter for o in runs)
+        optimizer.func_evals = max(o.func_evals for o in runs)
+        for name in ("loss", "converged", "stalled"):
+            setattr(optimizer, name, np.concatenate([getattr(o, name) for o in runs]))
+        return np.concatenate(coords)
+
+    def coords(self, x):
+        return self._coords(jnp.asarray(x), *self._base)
+
+
+class CartesianSfxnNetwork(_SfxnNetwork):
+    """Energy as a function of the coordinates of the movable atoms."""
+
+    def __init__(self, sfxn: Any, pose_stack: Any, coord_mask=None):
+        super().__init__(sfxn, pose_stack)
+        self._default_mask = coord_mask is None
+        # Padding atoms never contribute to a score, so by default they are
+        # not optimizer degrees of freedom either.
+        self.coord_mask = np.asarray(
+            pose_stack.real_atoms if coord_mask is None else coord_mask, dtype=bool
+        )
+        self._atom_idx = np.flatnonzero(self.coord_mask)
+        # pose of each element of the flattened [n_movable, 3] parameters
+        self.segment_ids = np.repeat(self._atom_idx // self.coord_mask.shape[1], 3)
+
+    def _reusable_for(self, sfxn, pose_stack, coord_mask=None) -> bool:
+        if coord_mask is None:
+            same_mask = self._default_mask
+        else:
+            same_mask = np.array_equal(coord_mask, self.coord_mask)
+        return same_mask and super()._reusable_for(sfxn, pose_stack)
+
+    def start(self, pose_stack: Any) -> np.ndarray:
+        self.pose_stack = pose_stack
+        self._base = (jnp.asarray(pose_stack.coords),)
+        return np.asarray(pose_stack.coords).reshape(-1, 3)[self._atom_idx]
+
+    def _pose(self, k: int) -> "CartesianSfxnNetwork":
+        """The network of pose ``k`` alone."""
+        mask = None if self._default_mask else self.coord_mask[k : k + 1]
+        return CartesianSfxnNetwork(self.sfxn, self.pose_stack[k], mask)
+
+    def _coords(self, x, base_coords):
+        flat = base_coords.reshape(-1, 3).at[self._atom_idx].set(x.astype(base_coords.dtype))
+        return flat.reshape(base_coords.shape)
+
+    _to_coords = staticmethod(_cartesian_coords)
+
+    def _program(self):
+        """Every padded coordinate is a parameter, and the mask says which
+        are free, so the parameter shapes follow from the size bucket alone."""
+        coords = self.list_scorer.pad(self.pose_stack.coords)
+        free = np.zeros(coords.shape, dtype=coords.dtype)
+        free[:, : self.coord_mask.shape[1]] = self.coord_mask[..., None]
+        n_poses = coords.shape[0]
+        return coords.reshape(n_poses, -1), {"free": free.reshape(n_poses, -1)}
+
+
+class KinForestSfxnNetwork(_SfxnNetwork):
+    """Energy as a function of the movable kinematic degrees of freedom."""
+
+    def __init__(
+        self,
+        sfxn: Any,
+        pose_stack: Any,
+        fold_forest: Any,
+        move_map: Any,
+        kin_dtype=np.float32,
+    ):
+        from jtmol.kinematics import MinimizerMap, construct_kin_module_data
+
+        super().__init__(sfxn, pose_stack)
+        # The move map is mutable, so later calls compare against a copy.
+        self.fold_forest = fold_forest
+        self.move_map = copy.deepcopy(move_map)
+        self.kin_dtype = np.dtype(kin_dtype)
+        self.kmd = construct_kin_module_data(fold_forest, pose_stack)
+        self.dof_mask = MinimizerMap(pose_stack, self.kmd, move_map).dof_mask
+        self._dof_idx = np.flatnonzero(self.dof_mask)
+        node_id = np.asarray(self.kmd.forest.id)
+        # node 0 is the kinematic root; it has no pose-stack atom
+        self._atom_idx = node_id[1:]
+        pose_for_node = node_id // pose_stack.max_n_atoms_per_pose
+        self.segment_ids = pose_for_node[self._dof_idx // self.dof_mask.shape[1]]
+
+    def _reusable_for(self, sfxn, pose_stack, fold_forest, move_map, kin_dtype) -> bool:
+        return (
+            np.dtype(kin_dtype) == self.kin_dtype
+            and np.array_equal(fold_forest.edges, self.fold_forest.edges)
+            and move_map == self.move_map
+            and super()._reusable_for(sfxn, pose_stack)
+        )
+
+    def start(self, pose_stack: Any) -> np.ndarray:
+        from jtmol.kinematics import inverse_kin
+
+        self.pose_stack = pose_stack
+        coords = np.asarray(pose_stack.coords)
+        kin_coords = np.zeros((len(self._atom_idx) + 1, 3), dtype=coords.dtype)
+        kin_coords[1:] = coords.reshape(-1, 3)[self._atom_idx]
+        dofs = inverse_kin(self.kmd.forest, kin_coords).raw
+        self._base = (dofs, jnp.asarray(coords))
+        return np.asarray(dofs).reshape(-1)[self._dof_idx].astype(self.kin_dtype)
+
+    def _pose(self, k: int) -> "KinForestSfxnNetwork":
+        """The network of pose ``k`` alone."""
+        forest = self.fold_forest
+        forest = type(forest)(edges=forest.edges[k : k + 1], n_edges=forest.n_edges[k : k + 1])
+        move_map = copy.copy(self.move_map)
+        for name, value in vars(move_map).items():
+            if isinstance(value, np.ndarray):
+                setattr(move_map, name, value[k : k + 1])
+        return KinForestSfxnNetwork(self.sfxn, self.pose_stack[k], forest, move_map, self.kin_dtype)
+
+    def _coords(self, x, base_dofs, base_coords):
+        from jtmol.kinematics import forward_kin
+
+        dofs = base_dofs.reshape(-1).at[self._dof_idx].set(x.astype(base_dofs.dtype))
+        kin_coords = forward_kin(
+            self.kmd.forest, dofs.reshape(base_dofs.shape), scan_data=self.kmd.scan_data_fw
+        )
+        flat = (
+            base_coords.reshape(-1, 3)
+            .at[self._atom_idx]
+            .set(kin_coords[1:].astype(base_coords.dtype))
+        )
+        return flat.reshape(base_coords.shape)
+
+    _to_coords = staticmethod(_kinematic_coords)
+
+    def _program(self):
+        """Every degree of freedom of a pose's nodes is a parameter in that
+        pose's row, and the mask says which are free."""
+        from jtmol.kinematics.operations import _resolve_gen_layout
+
+        dofs, base = self._base
+        coords = self.list_scorer.pad(base)
+        n_atoms, n_padded = base.shape[1], coords.shape[1]
+        node_id = np.asarray(self.kmd.forest.id)
+        layout = LBFGS_Armijo(segment_ids=np.repeat(np.maximum(node_id, 0) // n_atoms, 9))
+        layout._init_segments(node_id.size * 9)
+        gen_atoms, gen_valid = _resolve_gen_layout(self.kmd.forest, self.kmd.scan_data_fw)
+        transform = {
+            "free": layout._pad(self.dof_mask.reshape(-1).astype(self.kin_dtype)),
+            "slot": layout._pad_index.astype(np.int32),
+            "moves": self.dof_mask,
+            "dofs": dofs,
+            "forest": self.kmd.forest,
+            "gen_atoms": gen_atoms,
+            "gen_valid": gen_valid,
+            "atom": (self._atom_idx // n_atoms * n_padded + self._atom_idx % n_atoms).astype(
+                np.int32
+            ),
+            "coords": coords,
+        }
+        return layout._pad(np.asarray(dofs).reshape(-1).astype(self.kin_dtype)), transform
+
+
+def _run_min(network, pose_stack, optimizer_cls, optimizer_kwargs, verbose):
+    """Minimize ``pose_stack`` over the parameters of ``network``.
+
+    Returns the minimized pose stack and the optimizer that produced it.
+    """
+    start_time = time.perf_counter()
+    kwargs = dict(optimizer_kwargs or {})
+    # Per-pose segments give each pose its own inverse-Hessian estimate and
+    # convergence test, so minimizing a stack matches minimizing its poses
+    # one at a time.
+    segmented = getattr(optimizer_cls, "supports_segments", False)
+    if segmented:
+        kwargs["segment_ids"] = network.segment_ids
+    optimizer = optimizer_cls(**kwargs)
+    compiled = optimizer_cls is LBFGS_Armijo
+    per_pose = compiled and network.splits(pose_stack)
+    x0 = None if per_pose else network.start(pose_stack)
+    if per_pose:
+        coords = network.minimize_poses(pose_stack, optimizer)
+    elif compiled and network.on_list():
+        coords = network.minimize_on_list(optimizer)
+    else:
+
+        def closure(x):
+            energy, grad = network.value_and_grad(x)
+            return (energy if segmented else jnp.sum(energy)), grad
+
+        coords = network.coords(optimizer.minimize(closure, x0))
+    result = pose_stack.replace(coords=coords)
+    if verbose:
+        print(f"run_min {time.perf_counter() - start_time: .2f}")
+    return result, optimizer
+
+
+class CartesianMinimizer:
+    """Reusable Cartesian minimizer for pose stacks of stable topology.
+
+    Keeps the score-function setup and compiled energy between calls and
+    reuses them while the score function, topology and coordinate mask stay
+    the same; anything else rebuilds them. ``optimizer`` holds the optimizer
+    of the last call.
+    """
+
+    def __init__(self):
+        self.network: Optional[CartesianSfxnNetwork] = None
+        self.optimizer = None
+
+    def release_retained_state(self) -> None:
+        """Drop the topology-specific setup and the compiled energy."""
+        self.network = None
+        self.optimizer = None
+
+    def __call__(
+        self,
+        pose_stack: Any,
+        sfxn: Any,
+        coord_mask=None,
+        optimizer_cls=LBFGS_Armijo,
+        optimizer_kwargs: Optional[dict] = None,
+        verbose: bool = False,
+        fast: bool = True,
+    ) -> Any:
+        _assert_dense_for_minimization(sfxn)
+        if self.network is None or not self.network._reusable_for(sfxn, pose_stack, coord_mask):
+            self.network = CartesianSfxnNetwork(sfxn, pose_stack, coord_mask)
+        self.network.fast = fast
+        result, self.optimizer = _run_min(
+            self.network, pose_stack, optimizer_cls, optimizer_kwargs, verbose
+        )
+        return result
+
+
+class KinematicMinimizer:
+    """Reusable kinematic minimizer for pose stacks of stable topology.
+
+    Keeps the kinematic forest, the score-function setup and the compiled
+    energy between calls and reuses them while the score function, topology,
+    fold forest and move map stay the same.
+
+    Args:
+        kin_dtype: dtype of the optimized degrees of freedom. Forward
+            kinematics itself runs in jtmol's kinematics precision.
+    """
+
+    def __init__(self, kin_dtype=np.float32):
+        self.kin_dtype = kin_dtype
+        self.network: Optional[KinForestSfxnNetwork] = None
+        self.optimizer = None
+
+    def release_retained_state(self) -> None:
+        """Drop the topology-specific setup and the compiled energy."""
+        self.network = None
+        self.optimizer = None
+
+    def __call__(
+        self,
+        pose_stack: Any,
+        sfxn: Any,
+        fold_forest: Any,
+        move_map: Any,
+        optimizer_cls=LBFGS_Armijo,
+        optimizer_kwargs: Optional[dict] = None,
+        verbose: bool = False,
+        fast: bool = True,
+    ) -> Any:
+        _assert_dense_for_minimization(sfxn)
+        if self.network is None or not self.network._reusable_for(
+            sfxn, pose_stack, fold_forest, move_map, self.kin_dtype
+        ):
+            self.network = KinForestSfxnNetwork(
+                sfxn, pose_stack, fold_forest, move_map, self.kin_dtype
+            )
+        self.network.fast = fast
+        result, self.optimizer = _run_min(
+            self.network, pose_stack, optimizer_cls, optimizer_kwargs, verbose
+        )
+        return result
+
+
 def run_cart_min(
     pose_stack: Any,
-    score_function: Any,
-    move_map: Optional[Any] = None,
-    max_iter: int = 100,
-    history: int = 5,
-    gtol: float = 1e-5,
-    ftol: float = 1e-6,
+    sfxn: Any,
+    coord_mask=None,
+    optimizer_cls=LBFGS_Armijo,
+    optimizer_kwargs: Optional[dict] = None,
     verbose: bool = False,
+    fast: bool = True,
 ) -> Any:
-    """Minimize energy w.r.t. Cartesian coordinates.
+    """Minimize a pose stack in Cartesian coordinate space.
 
-    Flattens ``pose_stack.coords`` to a 1D vector, calls
-    :func:`lbfgs_minimize` on an energy closure that reshapes back and
-    runs the score function, then unpacks the optimized coords into a
-    new :class:`~jtmol.pose.pose_stack.PoseStack`.
+    Args:
+        pose_stack: structures and coordinates to minimize. A coordinate that
+            is not finite is a ValueError on the neighbour list.
+        sfxn: score function defining the objective.
+        coord_mask: movable atoms, ``bool[pose, atom]``; ``None`` moves all.
+        optimizer_cls: optimizer class, see the module docstring.
+        optimizer_kwargs: optional optimizer constructor arguments.
+        verbose: print the minimization time.
+        fast: minimize on the neighbour-list energy, see the module
+            docstring. ``False`` always uses the dense energy.
 
-    Parameters
-    ----------
-    pose_stack
-        Input pose stack. Its ``coords`` leaf is the optimization target.
-    score_function
-        Callable returning per-pose energies. Must accept a
-        ``coords_override`` keyword so we can inject the candidate coords
-        each iteration without mutating the pose stack.
-    move_map
-        Optional :class:`CartesianMoveMap` or raw mask (see
-        :func:`_flat_coord_mask`).
-    max_iter, history, gtol, ftol
-        Passed through to :func:`lbfgs_minimize`.
-    verbose
-        Forward to the minimizer's verbose flag.
-
-    Returns
-    -------
-    PoseStack
-        A new pose stack with optimized coordinates.
+    Returns:
+        A new pose stack with the minimized coordinates.
     """
-    _assert_dense_for_minimization(score_function)
-    coords = jnp.asarray(pose_stack.coords)
-    orig_shape = coords.shape
-    x0 = coords.reshape(-1)
-
-    mask = _flat_coord_mask(pose_stack, move_map)
-
-    # Precompute per-pose term state so the setup doesn't retrace each
-    # iteration. This mirrors upstream where ``render_whole_pose_scoring_module``
-    # is called once in ``CartesianSfxnNetwork.__init__``.
-    try:
-        state = score_function.setup_for_pose_stack(pose_stack)
-    except AttributeError:
-        state = None
-
-    # Prefer the ScoreFunction's own jit cache when available: it closes
-    # over ``pose_stack`` and ``state`` as pytrees (static shape, traced
-    # array leaves) and gets reused across ``run_cart_min`` calls for
-    # the same pose stack. Falls back to a local closure if the user
-    # passed a score-function-like object without ``jitted_value_and_grad``
-    # (e.g. a legacy callable).
-    jitted_vg = getattr(score_function, "jitted_value_and_grad", None)
-    if jitted_vg is not None:
-        vg_on_coords = jitted_vg(pose_stack, state=state)
-
-        def value_and_grad_flat(x_flat: jnp.ndarray):
-            c = x_flat.reshape(orig_shape).astype(coords.dtype)
-            per_pose, grad_coords = vg_on_coords(c)
-            return jnp.sum(per_pose), grad_coords.reshape(-1).astype(x_flat.dtype)
-
-        def energy(x_flat: jnp.ndarray) -> jnp.ndarray:
-            # Retained so ``lbfgs_minimize`` has a scalar ``fn`` for any
-            # diagnostic path, but it's never differentiated — the
-            # value-and-grad above shortcuts the whole thing.
-            c = x_flat.reshape(orig_shape).astype(coords.dtype)
-            per_pose, _ = vg_on_coords(c)
-            return jnp.sum(per_pose)
-
-        result = lbfgs_minimize(
-            energy,
-            x0,
-            max_iter=max_iter,
-            history=history,
-            gtol=gtol,
-            ftol=ftol,
-            grad_mask=mask,
-            verbose=verbose,
-            value_and_grad=value_and_grad_flat,
-        )
-    else:
-        def energy(x_flat: jnp.ndarray) -> jnp.ndarray:
-            c = x_flat.reshape(orig_shape).astype(coords.dtype)
-            if state is None:
-                per_pose = score_function(pose_stack, coords_override=c)
-            else:
-                per_pose = score_function(pose_stack, state=state, coords_override=c)
-            return jnp.sum(per_pose)
-
-        result = lbfgs_minimize(
-            energy,
-            x0,
-            max_iter=max_iter,
-            history=history,
-            gtol=gtol,
-            ftol=ftol,
-            grad_mask=mask,
-            verbose=verbose,
-        )
-
-    new_coords = result["x"].reshape(orig_shape).astype(coords.dtype)
-    return pose_stack.replace(coords=new_coords)
-
-
-# ---------------------------------------------------------------------------
-# Kinematic-DOF minimization
-# ---------------------------------------------------------------------------
-
-
-def _build_kinforest(pose_stack: Any, fold_forest: Optional[Any]):
-    """Construct a :class:`KinForest` for the given pose stack / fold forest.
-
-    If ``fold_forest`` is ``None``, we fall back to
-    :meth:`FoldForest.from_pose_stack`, matching upstream's implicit
-    default (and the behaviour of ``build_kinforest_network`` in
-    ``sfxn_modules.py`` when no fold forest was passed in).
-    """
-    from jtmol.kinematics import FoldForest
-
-    if fold_forest is None:
-        fold_forest = FoldForest.from_pose_stack(pose_stack)
-    kinforest = fold_forest.build_kinforest(pose_stack)
-    return fold_forest, kinforest
-
-
-def _kfo_to_pose_coords(
-    kin_coords: jnp.ndarray,
-    kinforest: Any,
-    orig_shape: Tuple[int, int, int],
-) -> jnp.ndarray:
-    """Scatter kin-forest-ordered coords back into the pose-stack layout.
-
-    ``kinforest.id`` holds the target-order index for every node (with
-    ``id == -1`` for the forest root and optionally other sentinel
-    slots). We only copy rows where ``id >= 0``; everything else is left
-    at the pose-stack default (zero-initialized here because we'll be
-    overwriting the coords tensor wholesale).
-    """
-    n_poses, max_n_atoms, _ = orig_shape
-    flat_coords = jnp.zeros((n_poses * max_n_atoms, 3), dtype=kin_coords.dtype)
-    ids = jnp.asarray(kinforest.id, dtype=jnp.int32)
-    # Valid entries (id >= 0) scatter into flat_coords.
-    valid = ids >= 0
-    safe_ids = jnp.where(valid, ids, 0)
-    # Segment-update: flat_coords[safe_ids] = kin_coords; then zero out
-    # the invalid writes. Using jnp.where on the source dodges needing
-    # a scatter-with-mask primitive.
-    src = jnp.where(valid[:, None], kin_coords, jnp.zeros_like(kin_coords))
-    flat_coords = flat_coords.at[safe_ids].set(src)
-    return flat_coords.reshape(orig_shape)
-
-
-def build_kinforest_network(
-    pose_stack: Any,
-    fold_forest: Optional[Any] = None,
-    move_map: Optional[Any] = None,
-) -> Dict[str, Any]:
-    """Build the KinForest plumbing needed for an internal-coord minimization.
-
-    Upstream exposes a ``build_kinforest_network`` helper returning a
-    ``KinForestSfxnNetwork`` module. In the JAX port we replace that
-    stateful object with a plain dict describing the pieces needed by
-    :func:`run_kin_min`:
-
-    ``fold_forest``
-        The resolved :class:`FoldForest` (auto-built from the pose stack
-        if none was passed).
-    ``kinforest``
-        Atom-level :class:`KinForest`.
-    ``full_dofs``
-        The ``[N, 9]`` DOF tensor recovered from the initial coords via
-        :func:`inverse_kin`.
-    ``dof_mask``
-        Float mask of the same shape as ``full_dofs``. ``1.0`` marks
-        movable DOFs. Built from the supplied ``move_map`` if present,
-        else defaults to the upstream ``phi_c`` for bond nodes plus the
-        first six DOFs for jump nodes.
-
-    This matches the upstream initializer's data layout so downstream
-    callers (tests, relaxation pipelines, etc.) can pull pieces out
-    independently.
-    """
-    from jtmol.kinematics import inverse_kin
-    from jtmol.kinematics.datatypes import NodeType, BondDOFTypes, JumpDOFTypes
-
-    fold_forest, kinforest = _build_kinforest(pose_stack, fold_forest)
-
-    # Flatten pose-stack coords then gather into kin-forest order.
-    flat_coords = jnp.asarray(pose_stack.coords, dtype=jnp.float64).reshape(-1, 3)
-    ids = jnp.asarray(kinforest.id, dtype=jnp.int32)
-    n_nodes = int(ids.shape[0])
-    safe_ids = jnp.where(ids >= 0, ids, 0)
-    kincoords = flat_coords[safe_ids]
-    # Force the root node (id == -1) to origin to match the upstream C++
-    # ``hts_from_frames`` contract that depends on HTs[0] = identity.
-    kincoords = kincoords.at[0].set(jnp.zeros(3, dtype=jnp.float64))
-
-    dof = inverse_kin(kinforest, kincoords)
-    full_dofs = dof.raw  # [N, 9], float64
-
-    # DOF mask. Without a move map we use upstream's default: torsion
-    # DOFs on bond nodes, first six DOFs on jump nodes.
-    if move_map is not None and hasattr(move_map, "to_dof_mask"):
-        dof_mask_bool = jnp.asarray(move_map.to_dof_mask(kinforest), dtype=jnp.bool_)
-    else:
-        dof_mask_bool = jnp.zeros((n_nodes, 9), dtype=jnp.bool_)
-        doftype = jnp.asarray(kinforest.doftype, dtype=jnp.int32)
-        bond_rows = doftype == int(NodeType.bond)
-        jump_rows = doftype == int(NodeType.jump)
-        # Enable phi_c on bond nodes, first six DOFs on jump nodes.
-        col_idx = jnp.arange(9)
-        bond_col_mask = col_idx == int(BondDOFTypes.phi_c)
-        jump_col_mask = col_idx < int(JumpDOFTypes.RBdel_gamma) + 1
-        dof_mask_bool = jnp.where(
-            bond_rows[:, None] & bond_col_mask[None, :], True, dof_mask_bool
-        )
-        dof_mask_bool = jnp.where(
-            jump_rows[:, None] & jump_col_mask[None, :], True, dof_mask_bool
-        )
-
-    dof_mask = dof_mask_bool.astype(jnp.float64)
-
-    return {
-        "fold_forest": fold_forest,
-        "kinforest": kinforest,
-        "full_dofs": full_dofs,
-        "dof_mask": dof_mask,
-    }
+    return CartesianMinimizer()(
+        pose_stack,
+        sfxn,
+        coord_mask=coord_mask,
+        optimizer_cls=optimizer_cls,
+        optimizer_kwargs=optimizer_kwargs,
+        verbose=verbose,
+        fast=fast,
+    )
 
 
 def run_kin_min(
     pose_stack: Any,
-    score_function: Any,
-    fold_forest: Optional[Any] = None,
-    move_map: Optional[Any] = None,
-    max_iter: int = 100,
-    history: int = 5,
-    gtol: float = 1e-5,
-    ftol: float = 1e-6,
+    sfxn: Any,
+    ff: Any,
+    mm: Any,
+    optimizer_cls=LBFGS_Armijo,
+    optimizer_kwargs: Optional[dict] = None,
     verbose: bool = False,
+    kin_dtype=np.float32,
+    fast: bool = True,
 ) -> Any:
-    """Minimize energy w.r.t. kinematic DOFs (internal coordinates).
+    """Minimize a pose stack in internal-coordinate space.
 
-    Procedure:
+    Args:
+        pose_stack: structures and coordinates to minimize. A coordinate that
+            is not finite is a ValueError on the neighbour list.
+        sfxn: score function defining the objective.
+        ff: fold forest defining the kinematic tree.
+        mm: move map selecting the degrees of freedom allowed to move.
+        optimizer_cls: optimizer class, see the module docstring.
+        optimizer_kwargs: optional optimizer constructor arguments.
+        verbose: print the minimization time.
+        kin_dtype: dtype of the optimized degrees of freedom.
+        fast: as in :func:`run_cart_min`.
 
-    1. Build the :class:`KinForest` via
-       :func:`build_kinforest_network`.
-    2. Recover the initial DOF 9-vector per node via
-       :func:`inverse_kin`.
-    3. Flatten the movable DOFs into a 1D vector; compose
-       ``forward_kin -> scatter-to-pose-layout -> score_function`` into a
-       scalar-output energy function.
-    4. Run :func:`lbfgs_minimize` on that energy.
-    5. Re-run ``forward_kin`` with the optimized DOFs and write the
-       updated coords into a new :class:`PoseStack`.
-
-    ``jax.grad`` walks through the forward-kin + score composition
-    automatically.
+    Returns:
+        A new pose stack with the minimized coordinates.
     """
-    from jtmol.kinematics.operations import forward_kin
-
-    _assert_dense_for_minimization(score_function)
-    net = build_kinforest_network(pose_stack, fold_forest=fold_forest, move_map=move_map)
-    kinforest = net["kinforest"]
-    full_dofs = jnp.asarray(net["full_dofs"], dtype=jnp.float64)
-    dof_mask = jnp.asarray(net["dof_mask"], dtype=jnp.float64)
-
-    orig_shape = pose_stack.coords.shape  # [P, A, 3]
-    dofs_shape = full_dofs.shape  # [N, 9]
-    x0 = full_dofs.reshape(-1)
-    mask = dof_mask.reshape(-1)
-
-    try:
-        state = score_function.setup_for_pose_stack(pose_stack)
-    except AttributeError:
-        state = None
-
-    def energy(x_flat: jnp.ndarray) -> jnp.ndarray:
-        dofs = x_flat.reshape(dofs_shape).astype(jnp.float64)
-        kin_coords = forward_kin(kinforest, dofs)  # [N, 3], float64
-        pose_coords = _kfo_to_pose_coords(kin_coords, kinforest, orig_shape)
-        pose_coords = pose_coords.astype(jnp.float32)
-        if state is None:
-            per_pose = score_function(pose_stack, coords_override=pose_coords)
-        else:
-            per_pose = score_function(
-                pose_stack, state=state, coords_override=pose_coords
-            )
-        return jnp.sum(per_pose)
-
-    result = lbfgs_minimize(
-        energy,
-        x0,
-        max_iter=max_iter,
-        history=history,
-        gtol=gtol,
-        ftol=ftol,
-        grad_mask=mask,
+    return KinematicMinimizer(kin_dtype=kin_dtype)(
+        pose_stack,
+        sfxn,
+        ff,
+        mm,
+        optimizer_cls=optimizer_cls,
+        optimizer_kwargs=optimizer_kwargs,
         verbose=verbose,
+        fast=fast,
     )
-
-    final_dofs = result["x"].reshape(dofs_shape).astype(jnp.float64)
-    # Apply the mask once more so frozen DOFs are pinned at their
-    # initial values (lbfgs_minimize already does this inside, but be
-    # defensive — external callers rely on exact DOF preservation).
-    final_dofs = jnp.where(dof_mask != 0.0, final_dofs, full_dofs)
-
-    final_kin_coords = forward_kin(kinforest, final_dofs)
-    final_pose_coords = _kfo_to_pose_coords(
-        final_kin_coords, kinforest, orig_shape
-    ).astype(pose_stack.coords.dtype)
-
-    return pose_stack.replace(coords=final_pose_coords)
-
-
-# ---------------------------------------------------------------------------
-# Top-level dispatcher
-# ---------------------------------------------------------------------------
-
-
-def run_min(
-    pose_stack: Any,
-    score_function: Any,
-    cartesian: bool = True,
-    **kwargs,
-) -> Any:
-    """Run energy minimization on ``pose_stack``.
-
-    Dispatches to :func:`run_cart_min` when ``cartesian=True`` (the
-    default, matching upstream's common usage) or :func:`run_kin_min`
-    otherwise. Unknown keyword arguments are forwarded verbatim.
-    """
-    if cartesian:
-        return run_cart_min(pose_stack, score_function, **kwargs)
-    return run_kin_min(pose_stack, score_function, **kwargs)
 
 
 __all__ = [
-    "build_kinforest_network",
+    "CartesianMinimizer",
+    "CartesianSfxnNetwork",
+    "KinForestSfxnNetwork",
+    "KinematicMinimizer",
     "run_cart_min",
     "run_kin_min",
-    "run_min",
 ]

@@ -11,9 +11,7 @@ import jax
 import jax.numpy as jnp
 
 
-def coord_dihedrals(
-    a: jax.Array, b: jax.Array, c: jax.Array, d: jax.Array
-) -> jax.Array:
+def coord_dihedrals(a: jax.Array, b: jax.Array, c: jax.Array, d: jax.Array) -> jax.Array:
     """Signed dihedral angle in ``(-pi, pi]`` for each row of inputs.
 
     Parameters

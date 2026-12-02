@@ -2,26 +2,25 @@
 
 The format is a plain YAML document with three top-level keys:
 
-  * ``chemical.residues`` — a list of residue defs. Each residue has
+  * ``chemical.residues`` - a list of residue defs. Each residue has
     ``name``, ``base_name``, ``name3``, ``io_equiv_class``, ``atoms``
     (list of ``{name, atom_type}``), ``bonds``
     (list of ``[a, b, order, is_ring]``), ``icoors``
     (list of internal-coord entries with phi/theta/d/parent/grand_parent/great_grand_parent),
     ``properties``, ``torsions``, ``chi_samples``, ``connections``,
     and ``default_jump_connection_atom``.
-  * ``elec.atom_charge_parameters`` — per-atom partial charges.
-  * ``cartbonded.residue_params`` — per-residue length/angle/torsion
-    parameters (unused by the current jtmol scaffold; parsed but stored
-    raw on the params file).
+  * ``elec.atom_charge_parameters`` - per-atom partial charges.
+  * ``cartbonded.residue_params`` - per-residue length/angle/torsion
+    parameters (parsed and stored raw on the params file; this module
+    does not interpret them).
 
 This module exposes :func:`load_ligand_params_file` which structures a
 ``.tmol`` file into a frozen :class:`LigandParamsFile` and a list of
 ``jtmol.database.chemical.RawResidueType`` instances ready to be
 appended to the default :class:`ChemicalDatabase`. The YAML's 4-tuple
 bond format ``[a, b, order, is_ring]`` is collapsed to the 2-tuple
-``(a, b)`` jtmol's ``RawResidueType`` already uses (order/aromaticity
-metadata is currently only consumed by the upstream cartbonded path
-and is not load-bearing for PoseStack construction).
+``(a, b)`` of jtmol's ``RawResidueType`` (PoseStack construction does
+not read the order/aromaticity metadata).
 
 Pure Python. No torch, JAX, or RDKit imports.
 """
@@ -30,7 +29,7 @@ from __future__ import annotations
 
 import math
 from pathlib import Path
-from typing import Any, Dict, List, Mapping, Tuple
+from typing import Any, Dict, Mapping, Tuple
 
 import attr
 import yaml
@@ -64,10 +63,9 @@ class LigandParamsFile:
     :class:`PackedBlockTypes`.
 
     ``atom_charges`` maps ``(res_name, atom_name) -> partial_charge`` for
-    use by the ``fa_elec`` term. Kept as raw payload for now.
+    use by the ``fa_elec`` term.
 
-    ``cartbonded_params`` is the verbatim YAML block. Consumed by the
-    ``cartbonded`` term in upstream; jtmol does not parse it yet.
+    ``cartbonded_params`` is the verbatim YAML block, stored unparsed.
     """
 
     residues: Tuple[RawResidueType, ...]
@@ -135,19 +133,22 @@ def _default_chem_properties() -> ChemicalProperties:
 def _structure_residue(d: Mapping[str, Any]) -> RawResidueType:
     """Structure one residue entry into a :class:`RawResidueType`.
 
-    The YAML's bond entries are 4-tuples ``[a, b, order, is_ring]``;
-    jtmol's :class:`RawResidueType` only stores 2-tuples ``(a, b)`` for
-    now (order/aromaticity is consumed by paths jtmol has not ported).
+    Bond entries are ``[a, b, order, is_ring]``; a two-field entry is a
+    single bond outside a ring.
     """
     atoms = tuple(
-        Atom(name=str(a["name"]), atom_type=str(a["atom_type"]))
-        for a in d.get("atoms", ())
+        Atom(name=str(a["name"]), atom_type=str(a["atom_type"])) for a in d.get("atoms", ())
     )
     bonds_raw = d.get("bonds", ())
-    bonds: List[Tuple[str, str]] = []
-    for b in bonds_raw:
-        # Accept both 2-tuple and 4-tuple bond entries.
-        bonds.append((str(b[0]), str(b[1])))
+    bonds = [
+        (
+            str(b[0]),
+            str(b[1]),
+            str(b[2]) if len(b) > 2 else "SINGLE",
+            bool(b[3]) if len(b) > 3 else False,
+        )
+        for b in bonds_raw
+    ]
 
     icoors = tuple(_structure_icoor(ic) for ic in d.get("icoors", ()))
 
@@ -185,13 +186,7 @@ def load_ligand_params_file(path: str | Path) -> LigandParamsFile:
     residue_entries = chemical_block.get("residues", []) or []
     residues = tuple(_structure_residue(d) for d in residue_entries)
 
-    atom_type_names: List[str] = []
-    seen: set = set()
-    for res in residues:
-        for atom in res.atoms:
-            if atom.atom_type not in seen:
-                seen.add(atom.atom_type)
-                atom_type_names.append(atom.atom_type)
+    atom_type_names = list(dict.fromkeys(atom.atom_type for res in residues for atom in res.atoms))
 
     elec_block = (raw or {}).get("elec", {}) or {}
     atom_charges: Dict[Tuple[str, str], float] = {}

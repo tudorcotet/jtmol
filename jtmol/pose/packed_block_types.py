@@ -1,4 +1,4 @@
-"""JAX port of ``tmol.pose.packed_block_types``.
+"""Packed residue-type palettes, after ``tmol.pose.packed_block_types``.
 
 ``PackedBlockTypes`` is the "palette" of residue types used in a
 ``PoseStack``. It flattens the per-residue-type arrays (atom types,
@@ -7,24 +7,21 @@ packed, block-wise arrays indexed by block-type-index.
 
 The upstream class is an ``attr.s`` class that stores ``torch.Tensor``s
 plus some auxiliary Python objects (``chem_db``, ``restype_set``,
-``pandas.Index`` of names). This port swaps:
-
-  * ``torch`` → ``jax.numpy``;
-  * ``attr.s`` → the jtmol ``@pytree_dataclass`` wrapper so the whole
-    object flows through ``jit``/``vmap``/``grad`` naturally as a
-    pytree, with array fields as leaves and Python containers /
-    ``RefinedResidueType``s as aux data.
+``pandas.Index`` of names). Here the arrays are ``jax.numpy`` arrays and the
+class is a jtmol ``@pytree_dataclass``, so the whole object flows through
+``jit``/``vmap``/``grad`` as a pytree, with array fields as leaves and Python
+containers and ``RefinedResidueType``s as aux data.
 
 Only the subset of fields that do *not* depend on torsion / polymeric
 connection bookkeeping (``ordered_torsions`` etc.) is populated here;
-those are handled by other specialised pytrees elsewhere in the port.
-The fields we expose match the "palette" as used by scoring-term
+those are handled by other specialised pytrees elsewhere in jtmol.
+The fields here match the "palette" as used by scoring-term
 setup and by ``PoseStack``'s block-wise lookups.
 
 Imports of the chemical-side classes (``RefinedResidueType``,
-``PatchedChemicalDatabase``) are done *lazily* inside methods so this
-module can be imported before the chemical subpackage is fully ported
-without triggering circular imports.
+``PatchedChemicalDatabase``) are done *lazily* inside methods, so that
+importing this module does not import the chemical subpackage, which
+avoids a circular import.
 """
 
 from __future__ import annotations
@@ -34,7 +31,7 @@ from typing import Any, List, Sequence, Tuple
 import jax.numpy as jnp
 import numpy as np
 
-from jtmol.types import pytree_dataclass
+from jtmol.types import as_jnp, pytree_dataclass
 
 
 # --------------------------------------------------------------------------- #
@@ -70,7 +67,7 @@ def _path_distance_within_residue(
 
     BFS from each source atom -- avoids the scipy.sparse dependency of
     the upstream implementation while producing an identical result for
-    the connectivity we care about (unweighted undirected bond graph).
+    this connectivity (unweighted undirected bond graph).
     """
     if n_atoms == 0:
         return np.zeros((0, 0), dtype=np.int32)
@@ -99,6 +96,52 @@ def _path_distance_within_residue(
                         nxt.append(v)
             frontier = nxt
     return dist
+
+
+# Palettes made by ``PackedBlockTypes.with_residue_classes``, with the palette
+# each grew from so its id stays taken.
+_EXTENDED: dict = {}
+_MAX_EXTENDED = 32
+
+# Palettes made by ``union_palette``, with the palettes each was made from.
+_UNIONS: dict = {}
+
+
+def union_palette(palettes: Sequence["PackedBlockTypes"]) -> tuple:
+    """One palette holding the block types of all ``palettes``.
+
+    Returns it with, per input palette, the index each of its block types has
+    in it. Block types are matched by name, so the palettes must come from one
+    parameter database. The largest palette is returned itself when it holds
+    every type; otherwise the missing types follow its own. One object is
+    returned per set of palettes, so stacks made of the same palettes share
+    what the energy terms keep per palette.
+    """
+    distinct = list({id(p): p for p in palettes}.values())
+    key = tuple(sorted(map(id, distinct)))
+    if key not in _UNIONS:
+        base = max(distinct, key=lambda p: p.n_types)
+        names = {bt.name for bt in base.active_block_types}
+        atom_types = [t.name for t in base.chem_db.atom_types]
+        added = []
+        for palette in distinct:
+            if [t.name for t in palette.chem_db.atom_types] != atom_types:
+                raise ValueError("palettes of different parameter databases cannot be joined")
+            for bt in palette.active_block_types:
+                if bt.name not in names:
+                    names.add(bt.name)
+                    added.append(bt)
+        union = base
+        if added:
+            union = type(base).from_restypes(base.chem_db, [*base.active_block_types, *added])
+        _UNIONS[key] = (distinct, union)
+        if len(_UNIONS) > _MAX_EXTENDED:
+            del _UNIONS[next(iter(_UNIONS))]
+    union = _UNIONS[key][1]
+    index = {bt.name: i for i, bt in enumerate(union.active_block_types)}
+    return union, [
+        np.array([index[bt.name] for bt in p.active_block_types], dtype=np.int32) for p in palettes
+    ]
 
 
 # --------------------------------------------------------------------------- #
@@ -169,8 +212,8 @@ class PackedBlockTypes:
         onto whatever device ``jax.numpy`` defaults to via
         ``jnp.asarray``.
         """
-        # Lazy imports so a not-yet-ported chemical subpackage does not
-        # break module import.
+        # Imported here (see the module docstring). If the import fails, a
+        # residue type without ``ideal_coords`` keeps zero ideal coordinates.
         try:
             from jtmol.chemical.ideal_coords import (  # noqa: F401
                 build_ideal_coords,
@@ -206,9 +249,7 @@ class PackedBlockTypes:
         # -------------------------------------------------------------- #
         # Per-type scalar counts                                          #
         # -------------------------------------------------------------- #
-        n_atoms_np = np.asarray(
-            [len(rt.atoms) for rt in active_types], dtype=np.int32
-        )
+        n_atoms_np = np.asarray([len(rt.atoms) for rt in active_types], dtype=np.int32)
         n_bonds_np = np.asarray(
             [
                 (rt.bond_indices.shape[0] if rt.bond_indices is not None else 0)
@@ -216,9 +257,7 @@ class PackedBlockTypes:
             ],
             dtype=np.int32,
         )
-        n_conn_np = np.asarray(
-            [len(rt.connections) for rt in active_types], dtype=np.int32
-        )
+        n_conn_np = np.asarray([len(rt.connections) for rt in active_types], dtype=np.int32)
 
         # -------------------------------------------------------------- #
         # Per-atom packed arrays                                          #
@@ -235,7 +274,7 @@ class PackedBlockTypes:
             atom_is_real_np[i, : len(atoms)] = True
 
             # Main-chain atom set (may be ``None`` / empty for non-
-            # polymeric residues). We use *set* membership rather than
+            # polymeric residues). Membership is tested by *name* rather than
             # atom index because some variants re-order atoms.
             mc_atoms: set[str]
             try:
@@ -250,9 +289,7 @@ class PackedBlockTypes:
                 atype = atom.atom_type
                 atom_types_np[i, j] = atom_type_index.get(atype, -1)
                 elem = atom_element.get(atype, None)
-                atom_elements_np[i, j] = (
-                    element_index.get(elem, -1) if elem is not None else -1
-                )
+                atom_elements_np[i, j] = element_index.get(elem, -1) if elem is not None else -1
                 atom_is_hydrogen_np[i, j] = elem == "H"
                 atom_is_backbone_np[i, j] = atom.name in mc_atoms
             # pad names out to ``max_n_atoms`` with the empty string
@@ -292,25 +329,25 @@ class PackedBlockTypes:
                 ic = _build_ideal_coords(rt)
             if ic is not None and ic.shape[0] > 0:
                 # ``rt.ideal_coords`` is defined over all icoors
-                # (atoms + connections); we take only the first
-                # ``n_atoms`` rows, which correspond to real atoms.
+                # (atoms + connections); only the first
+                # ``n_atoms`` rows, which correspond to real atoms, are taken.
                 n = min(len(rt.atoms), ic.shape[0])
                 ideal_coords_np[i, :n] = ic[:n].astype(np.float32)
 
         # -------------------------------------------------------------- #
         # Intra-residue path distances                                    #
         # -------------------------------------------------------------- #
-        intrares_pd_np = np.zeros(
-            (n_types, max_n_atoms, max_n_atoms), dtype=np.int32
-        )
+        intrares_pd_np = np.zeros((n_types, max_n_atoms, max_n_atoms), dtype=np.int32)
         for i, rt in enumerate(active_types):
             n = len(rt.atoms)
             # Prefer the cached ``path_distance`` attribute when present;
             # otherwise compute via BFS.
             pd = getattr(rt, "path_distance", None)
             if pd is None:
-                bi = rt.bond_indices if rt.bond_indices is not None else np.zeros(
-                    (0, 2), dtype=np.int32
+                bi = (
+                    rt.bond_indices
+                    if rt.bond_indices is not None
+                    else np.zeros((0, 2), dtype=np.int32)
                 )
                 pd = _path_distance_within_residue(n, bi)
             intrares_pd_np[i, :n, :n] = pd[:n, :n].astype(np.int32)
@@ -326,18 +363,18 @@ class PackedBlockTypes:
             max_n_atoms=int(max_n_atoms),
             max_n_bonds=int(max_n_bonds),
             max_n_conn=int(max_n_conn),
-            n_atoms=jnp.asarray(n_atoms_np),
-            atom_is_real=jnp.asarray(atom_is_real_np),
-            atom_elements=jnp.asarray(atom_elements_np),
-            atom_types=jnp.asarray(atom_types_np),
-            atom_is_hydrogen=jnp.asarray(atom_is_hydrogen_np),
-            atom_is_backbone=jnp.asarray(atom_is_backbone_np),
-            bond_indices=jnp.asarray(bond_indices_np),
-            n_bonds=jnp.asarray(n_bonds_np),
-            ideal_coords=jnp.asarray(ideal_coords_np),
-            conn_atoms=jnp.asarray(conn_atoms_np),
-            n_conn=jnp.asarray(n_conn_np),
-            intrares_path_distance=jnp.asarray(intrares_pd_np),
+            n_atoms=as_jnp(n_atoms_np),
+            atom_is_real=as_jnp(atom_is_real_np),
+            atom_elements=as_jnp(atom_elements_np),
+            atom_types=as_jnp(atom_types_np),
+            atom_is_hydrogen=as_jnp(atom_is_hydrogen_np),
+            atom_is_backbone=as_jnp(atom_is_backbone_np),
+            bond_indices=as_jnp(bond_indices_np),
+            n_bonds=as_jnp(n_bonds_np),
+            ideal_coords=as_jnp(ideal_coords_np),
+            conn_atoms=as_jnp(conn_atoms_np),
+            n_conn=as_jnp(n_conn_np),
+            intrares_path_distance=as_jnp(intrares_pd_np),
         )
 
     # ------------------------------------------------------------------ #
@@ -367,7 +404,14 @@ class PackedBlockTypes:
         The palette ordering is: ALA, ALA:nterm, ALA:cterm,
         ALA:cterm:nterm, CYS, ... -- base-first then variants, so that
         callers which only rely on ``name3`` lookups of the 20 bases
-        (legacy path) still find them as the first representative.
+        find them as the first representative.
+
+        The DNA and RNA nucleotides follow the amino acids, each with its
+        5' and 3' terminus variants (``:na5prime``, ``:na5primephos``,
+        ``:na3prime`` and the two combinations). The D-amino acids and AIB
+        come last, each with the terminus variants of the L amino acids.
+        Metal ions and clusters are not in the default palette;
+        ``with_residue_classes`` adds the ones a structure holds.
         """
         # Lazy imports (see module docstring for why).
         if chem_db is None:
@@ -402,7 +446,7 @@ class PackedBlockTypes:
             "TYR",
         )
 
-        # Group residues by base ``name3``; we collect every variant
+        # Group residues by base ``name3``: every variant
         # whose ``name3`` matches one of the canonical AAs.
         by_name3: dict = {}
         for res in chem_db.residues:
@@ -415,7 +459,7 @@ class PackedBlockTypes:
         def _variant_sort_key(res: Any) -> tuple:
             """Sort key: base residue first, then by variant-tag tuple.
 
-            We rely on the residue's ``name`` being ``base`` (no colon)
+            This relies on the residue's ``name`` being ``base`` (no colon)
             for the base variant, and ``base:<display_name>[:...]`` for
             patched ones. The key orders:
 
@@ -430,31 +474,61 @@ class PackedBlockTypes:
             variants = tuple(parts[1:])
             return (len(variants), variants, name)
 
+        from jtmol.chemical.constants import nucleic_acid_3letter
+
+        # The other alpha amino acids of the database, the D-amino acids and
+        # AIB, come last, so the canonical twenty and the nucleotides keep
+        # their indices.
+        other_aas = tuple(
+            dict.fromkeys(
+                res.name3
+                for res in chem_db.residues
+                if res.properties.polymer.backbone_type == "alpha_aa"
+                and res.name3 not in canonical_aas
+            )
+        )
+
         selected: List[Any] = []
-        for aa in canonical_aas:
+        for aa in canonical_aas + nucleic_acid_3letter + other_aas:
             variants = sorted(by_name3.get(aa, []), key=_variant_sort_key)
             for res in variants:
                 if not isinstance(res, RefinedResidueType):
                     try:
                         import cattr
 
-                        res = cattr.structure(
-                            cattr.unstructure(res), RefinedResidueType
-                        )
+                        res = cattr.structure(cattr.unstructure(res), RefinedResidueType)
                     except Exception:
                         # Fall back to a direct construction using the
-                        # raw residue's fields. This requires the port's
+                        # raw residue's fields. This requires jtmol's
                         # ``RefinedResidueType`` to accept the same
                         # init-args as ``RawResidueType``.
                         res = RefinedResidueType(
-                            **{
-                                f.name: getattr(res, f.name)
-                                for f in res.__attrs_attrs__
-                            }
+                            **{f.name: getattr(res, f.name) for f in res.__attrs_attrs__}
                         )
                 selected.append(res)
 
         return cls.from_restypes(chem_db, selected)
+
+    def with_residue_classes(self, names: Sequence[str]) -> "PackedBlockTypes":
+        """This palette plus every database type of the io classes ``names``.
+
+        One object per set of classes, so structures holding the same ions
+        share a palette. An ion's six site connections widen every pose packed
+        with it, which is why ions stay out of the default palette.
+        """
+        have = {bt.io_equiv_class for bt in self.active_block_types}
+        key = (id(self), tuple(sorted(set(names) - have)))
+        if not key[1]:
+            return self
+        if key not in _EXTENDED:
+            added = [r for r in self.chem_db.residues if r.io_equiv_class in key[1]]
+            _EXTENDED[key] = (
+                self,
+                type(self).from_restypes(self.chem_db, [*self.active_block_types, *added]),
+            )
+            if len(_EXTENDED) > _MAX_EXTENDED:
+                del _EXTENDED[next(iter(_EXTENDED))]
+        return _EXTENDED[key][1]
 
     # ------------------------------------------------------------------ #
     # Lookup helpers                                                      #
@@ -464,15 +538,11 @@ class PackedBlockTypes:
         ``active_block_types``, or ``-1`` when absent.
 
         Returned as a plain ``numpy`` array -- these are discrete
-        metadata lookups, never something we want to trace through
+        metadata lookups, not something to trace through
         JAX.
         """
-        name_to_idx = {
-            rt.name: i for i, rt in enumerate(self.active_block_types)
-        }
-        return np.asarray(
-            [name_to_idx.get(rt.name, -1) for rt in res_types], dtype=np.int32
-        )
+        name_to_idx = {rt.name: i for i, rt in enumerate(self.active_block_types)}
+        return np.asarray([name_to_idx.get(rt.name, -1) for rt in res_types], dtype=np.int32)
 
 
-__all__ = ["PackedBlockTypes"]
+__all__ = ["PackedBlockTypes", "union_palette"]

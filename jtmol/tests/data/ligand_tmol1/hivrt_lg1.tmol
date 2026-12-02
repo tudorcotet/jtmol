@@ -1,0 +1,429 @@
+version: '5.2'
+chemical:
+  residues:
+  - name: LG1
+    base_name: LG1
+    name3: LG1
+    io_equiv_class: LG1
+    atoms:
+    - {name: C1, atom_type: CR}
+    - {name: C11, atom_type: CS2}
+    - {name: C7, atom_type: CR}
+    - {name: C10, atom_type: CR}
+    - {name: C12, atom_type: CS1}
+    - {name: C13, atom_type: CS3}
+    - {name: C14, atom_type: CS3}
+    - {name: C9, atom_type: CRp}
+    - {name: O2, atom_type: Oad}
+    - {name: N2, atom_type: Nin}
+    - {name: C8, atom_type: CRp}
+    - {name: O1, atom_type: Oad}
+    - {name: N1, atom_type: Nad3}
+    - {name: C15, atom_type: CS2}
+    - {name: O3, atom_type: Oet}
+    - {name: C16, atom_type: CS2}
+    - {name: C17, atom_type: CS3}
+    - {name: C2, atom_type: CR}
+    - {name: C3, atom_type: CR}
+    - {name: C4, atom_type: CR}
+    - {name: C5, atom_type: CR}
+    - {name: C6, atom_type: CR}
+    - {name: H7, atom_type: HC}
+    - {name: H8, atom_type: HC}
+    - {name: H9, atom_type: HC}
+    - {name: H10, atom_type: HC}
+    - {name: H11, atom_type: HC}
+    - {name: H12, atom_type: HC}
+    - {name: H13, atom_type: HC}
+    - {name: H14, atom_type: HC}
+    - {name: H15, atom_type: HC}
+    - {name: H6, atom_type: HN}
+    - {name: H16, atom_type: HC}
+    - {name: H17, atom_type: HC}
+    - {name: H18, atom_type: HC}
+    - {name: H19, atom_type: HC}
+    - {name: H20, atom_type: HC}
+    - {name: H21, atom_type: HC}
+    - {name: H22, atom_type: HC}
+    - {name: H1, atom_type: HR}
+    - {name: H2, atom_type: HR}
+    - {name: H3, atom_type: HR}
+    - {name: H4, atom_type: HR}
+    - {name: H5, atom_type: HR}
+    atom_aliases: []
+    bonds:
+    - [C1, C11, SINGLE, false]
+    - [C1, C2, DOUBLE, true]
+    - [C1, C6, DOUBLE, true]
+    - [C11, C7, SINGLE, false]
+    - [C11, H7, SINGLE, false]
+    - [C11, H8, SINGLE, false]
+    - [C7, C10, DOUBLE, true]
+    - [C7, N1, DOUBLE, true]
+    - [C10, C12, SINGLE, false]
+    - [C10, C9, DOUBLE, true]
+    - [C12, C13, SINGLE, false]
+    - [C12, C14, SINGLE, false]
+    - [C12, H9, SINGLE, false]
+    - [C13, H10, SINGLE, false]
+    - [C13, H11, SINGLE, false]
+    - [C13, H12, SINGLE, false]
+    - [C14, H13, SINGLE, false]
+    - [C14, H14, SINGLE, false]
+    - [C14, H15, SINGLE, false]
+    - [C9, O2, DOUBLE, false]
+    - [C9, N2, DOUBLE, true]
+    - [N2, C8, DOUBLE, true]
+    - [N2, H6, SINGLE, false]
+    - [C8, O1, DOUBLE, false]
+    - [C8, N1, DOUBLE, true]
+    - [N1, C15, SINGLE, false]
+    - [C15, O3, SINGLE, false]
+    - [C15, H16, SINGLE, false]
+    - [C15, H17, SINGLE, false]
+    - [O3, C16, SINGLE, false]
+    - [C16, C17, SINGLE, false]
+    - [C16, H18, SINGLE, false]
+    - [C16, H19, SINGLE, false]
+    - [C17, H20, SINGLE, false]
+    - [C17, H21, SINGLE, false]
+    - [C17, H22, SINGLE, false]
+    - [C2, C3, DOUBLE, true]
+    - [C2, H1, SINGLE, false]
+    - [C3, C4, DOUBLE, true]
+    - [C3, H2, SINGLE, false]
+    - [C4, C5, DOUBLE, true]
+    - [C4, H3, SINGLE, false]
+    - [C5, C6, DOUBLE, true]
+    - [C5, H4, SINGLE, false]
+    - [C6, H5, SINGLE, false]
+    connections: []
+    torsions:
+    - name: chi1
+      a: {atom: C10}
+      b: {atom: C7}
+      c: {atom: C11}
+      d: {atom: C1}
+    - name: chi2
+      a: {atom: C7}
+      b: {atom: C11}
+      c: {atom: C1}
+      d: {atom: C2}
+    - name: chi3
+      a: {atom: C7}
+      b: {atom: C10}
+      c: {atom: C12}
+      d: {atom: C13}
+    - name: chi4
+      a: {atom: C7}
+      b: {atom: N1}
+      c: {atom: C15}
+      d: {atom: O3}
+    - name: chi5
+      a: {atom: N1}
+      b: {atom: C15}
+      c: {atom: O3}
+      d: {atom: C16}
+    - name: chi6
+      a: {atom: C15}
+      b: {atom: O3}
+      c: {atom: C16}
+      d: {atom: C17}
+    icoors:
+    - {name: C7, phi: 0.0, theta: 0.0, d: 0.0, parent: C7, grand_parent: C7, great_grand_parent: C7}
+    - {name: C11, phi: 0.0, theta: 3.141592653589793, d: 1.5275258269993766, parent: C7,
+      grand_parent: C7, great_grand_parent: C7}
+    - {name: C10, phi: 0.0, theta: 1.0273577506634837, d: 1.3568709658382336, parent: C7,
+      grand_parent: C11, great_grand_parent: C7}
+    - {name: N1, phi: -3.1167125321768445, theta: 1.081739753833722, d: 1.4132418943667702,
+      parent: C7, grand_parent: C11, great_grand_parent: C10}
+    - {name: C1, phi: 1.9459440519460756, theta: 1.150248246538061, d: 1.5181932657764787,
+      parent: C11, grand_parent: C7, great_grand_parent: C10}
+    - {name: C12, phi: 0.07805215150869532, theta: 0.9129761445247722, d: 1.5274577686521893,
+      parent: C10, grand_parent: C7, great_grand_parent: C11}
+    - {name: C9, phi: -3.1353753209939743, theta: 1.0819279471863332, d: 1.490608234184456,
+      parent: C10, grand_parent: C7, great_grand_parent: C12}
+    - {name: C8, phi: 2.9785707980854874, theta: 1.0209596410708843, d: 1.391720659050644,
+      parent: N1, grand_parent: C7, great_grand_parent: C11}
+    - {name: C15, phi: -2.959581780393278, theta: 1.0235721223411605, d: 1.4690609484628416,
+      parent: N1, grand_parent: C7, great_grand_parent: C8}
+    - {name: C2, phi: 2.402924813429129, theta: 1.05900104916185, d: 1.4016548709598495,
+      parent: C1, grand_parent: C11, great_grand_parent: C7}
+    - {name: C6, phi: -0.7740329812500811, theta: 1.017226085672036, d: 1.399856001353454,
+      parent: C1, grand_parent: C11, great_grand_parent: C7}
+    - {name: C13, phi: -1.2529339352982263, theta: 1.170770381311076, d: 1.533223512252768,
+      parent: C12, grand_parent: C10, great_grand_parent: C7}
+    - {name: C14, phi: 1.002402287692461, theta: 1.1728291268649524, d: 1.5363959802313039,
+      parent: C12, grand_parent: C10, great_grand_parent: C7}
+    - {name: O2, phi: 3.0930015636365695, theta: 0.9986059663103735, d: 1.2273710589482965,
+      parent: C9, grand_parent: C10, great_grand_parent: C7}
+    - {name: N2, phi: -0.020184688095622197, theta: 1.1072017298350958, d: 1.3537027538728468,
+      parent: C9, grand_parent: C10, great_grand_parent: C7}
+    - {name: O1, phi: -2.970459588757477, theta: 0.9364285760921094, d: 1.2275271961588814,
+      parent: C8, grand_parent: N1, great_grand_parent: C7}
+    - {name: O3, phi: -2.5557564026368507, theta: 1.182237508439519, d: 1.424863211634454,
+      parent: C15, grand_parent: N1, great_grand_parent: C7}
+    - {name: C3, phi: 3.1344402833974305, theta: 1.0412885451115543, d: 1.3952366714045836,
+      parent: C2, grand_parent: C1, great_grand_parent: C11}
+    - {name: C5, phi: -3.1237954228397125, theta: 1.0344967158916014, d: 1.3970273974388858,
+      parent: C6, grand_parent: C1, great_grand_parent: C11}
+    - {name: C16, phi: 1.3341365595856105, theta: 1.1437746871552423, d: 1.4199698182634852,
+      parent: O3, grand_parent: C15, great_grand_parent: N1}
+    - {name: C4, phi: -0.02099742564502439, theta: 1.0441540494567256, d: 1.3921155539963197,
+      parent: C3, grand_parent: C2, great_grand_parent: C1}
+    - {name: C17, phi: 1.7007650743360005, theta: 1.2358226960479384, d: 1.5157521325193888,
+      parent: C16, grand_parent: O3, great_grand_parent: C15}
+    - {name: H7, phi: 2.179062634817825, theta: 1.2436207281916636, d: 1.0981026010811168,
+      parent: C11, grand_parent: C7, great_grand_parent: C1}
+    - {name: H8, phi: -2.108196459702148, theta: 1.1658598274610945, d: 1.091163012806292,
+      parent: C11, grand_parent: C7, great_grand_parent: C1}
+    - {name: H9, phi: -2.014967168282653, theta: 1.2453913703161121, d: 1.0966762825463594,
+      parent: C12, grand_parent: C10, great_grand_parent: C13}
+    - {name: H16, phi: 2.1072691239364594, theta: 1.1788243327161698, d: 1.090279629262135,
+      parent: C15, grand_parent: N1, great_grand_parent: O3}
+    - {name: H17, phi: -2.0814479926509284, theta: 1.2574367767497816, d: 1.0947488117175168,
+      parent: C15, grand_parent: N1, great_grand_parent: O3}
+    - {name: H1, phi: 3.1204466914357036, theta: 1.0374904212521696, d: 1.0876688326515855,
+      parent: C2, grand_parent: C1, great_grand_parent: C3}
+    - {name: H5, phi: -3.1260994058371465, theta: 1.0230734973242916, d: 1.0873325634374598,
+      parent: C6, grand_parent: C1, great_grand_parent: C5}
+    - {name: H10, phi: 1.2656725971109841, theta: 1.1734099268246885, d: 1.0927712845171234,
+      parent: C13, grand_parent: C12, great_grand_parent: C10}
+    - {name: H11, phi: 2.082198386497299, theta: 1.2150333859182867, d: 1.0951094074469312,
+      parent: C13, grand_parent: C12, great_grand_parent: H10}
+    - {name: H12, phi: -2.119070031483498, theta: 1.2029301211774444, d: 1.0958821951086983,
+      parent: C13, grand_parent: C12, great_grand_parent: H10}
+    - {name: H13, phi: 2.142210500557975, theta: 1.223014322414173, d: 1.0949722993240185,
+      parent: C14, grand_parent: C12, great_grand_parent: C10}
+    - {name: H14, phi: 2.0786615782901565, theta: 1.1852234001241024, d: 1.0948245367424059,
+      parent: C14, grand_parent: C12, great_grand_parent: H13}
+    - {name: H15, phi: -2.06920190522629, theta: 1.1759991747123053, d: 1.0958877452210782,
+      parent: C14, grand_parent: C12, great_grand_parent: H13}
+    - {name: H6, phi: 3.0141472377009544, theta: 1.0956799541754365, d: 1.0074306117960503,
+      parent: N2, grand_parent: C9, great_grand_parent: C8}
+    - {name: H2, phi: -3.1405074443886094, theta: 1.0515401273382303, d: 1.0875699181044778,
+      parent: C3, grand_parent: C2, great_grand_parent: C4}
+    - {name: H4, phi: 3.1413970503545166, theta: 1.0458869742544339, d: 1.0869296966243505,
+      parent: C5, grand_parent: C6, great_grand_parent: C4}
+    - {name: H18, phi: 2.0633270326553226, theta: 1.2727276328263355, d: 1.0944501719277766,
+      parent: C16, grand_parent: O3, great_grand_parent: C17}
+    - {name: H19, phi: -2.1615244671639933, theta: 1.184677963054447, d: 1.0956554782203975,
+      parent: C16, grand_parent: O3, great_grand_parent: C17}
+    - {name: H3, phi: -3.1408997789878286, theta: 1.0459608161319722, d: 1.0878584590180098,
+      parent: C4, grand_parent: C3, great_grand_parent: C5}
+    - {name: H20, phi: 0.9947425323894985, theta: 1.216798372298045, d: 1.0954933148001273,
+      parent: C17, grand_parent: C16, great_grand_parent: O3}
+    - {name: H21, phi: 2.1044428189927142, theta: 1.2070537389928866, d: 1.0930943234850286,
+      parent: C17, grand_parent: C16, great_grand_parent: H20}
+    - {name: H22, phi: -2.063001340735836, theta: 1.203633784126915, d: 1.0944559098895263,
+      parent: C17, grand_parent: C16, great_grand_parent: H20}
+    properties:
+      is_canonical: false
+      polymer:
+        is_polymer: false
+        polymer_type: null
+        backbone_type: null
+        mainchain_atoms: null
+        sidechain_chirality: NA
+        termini_variants: []
+      chemical_modifications: []
+      connectivity: []
+      protonation:
+        protonated_atoms: []
+        protonation_state: neutral
+        pH: 7
+      virtual: []
+    chi_samples: []
+    default_jump_connection_atom: C7
+    hydrogens_regenerated: true
+    is_ligand_fragment: false
+    rama_reference: null
+    dunbrack_reference: null
+    na_base_reference: null
+    reference_mirrored: false
+    one_letter_code: null
+    conjugation_context: []
+    metal_sites: []
+    io_bond_orders:
+    - - C1
+      - C6
+      - SINGLE
+    - - C7
+      - N1
+      - SINGLE
+    - - C10
+      - C9
+      - SINGLE
+    - - C9
+      - N2
+      - SINGLE
+    - - N2
+      - C8
+      - SINGLE
+    - - C8
+      - N1
+      - SINGLE
+    - - C2
+      - C3
+      - SINGLE
+    - - C4
+      - C5
+      - SINGLE
+  atom_type_elements:
+    CR: C
+    CS2: C
+    CS1: C
+    CS3: C
+    CRp: C
+    Oad: O
+    Nin: N
+    Nad3: N
+    Oet: O
+    HC: H
+    HN: H
+    HR: H
+elec:
+  atom_charge_parameters: [{res: LG1, atom: C1, charge: -0.1435}, {res: LG1, atom: C11,
+      charge: 0.2817}, {res: LG1, atom: C7, charge: -0.0292}, {res: LG1, atom: C10,
+      charge: -0.1238}, {res: LG1, atom: C12, charge: 0.1382}, {res: LG1, atom: C13,
+      charge: 0.0}, {res: LG1, atom: C14, charge: 0.0}, {res: LG1, atom: C9, charge: 0.6156},
+    {res: LG1, atom: O2, charge: -0.57}, {res: LG1, atom: N2, charge: -0.49}, {res: LG1,
+      atom: C8, charge: 0.69}, {res: LG1, atom: O1, charge: -0.57}, {res: LG1, atom: N1,
+      charge: -0.4691}, {res: LG1, atom: C15, charge: 0.5801}, {res: LG1, atom: O3,
+      charge: -0.56}, {res: LG1, atom: C16, charge: 0.28}, {res: LG1, atom: C17, charge: 0.0},
+    {res: LG1, atom: C2, charge: -0.15}, {res: LG1, atom: C3, charge: -0.15}, {res: LG1,
+      atom: C4, charge: -0.15}, {res: LG1, atom: C5, charge: -0.15}, {res: LG1, atom: C6,
+      charge: -0.15}, {res: LG1, atom: H7, charge: 0.0}, {res: LG1, atom: H8, charge: 0.0},
+    {res: LG1, atom: H9, charge: 0.0}, {res: LG1, atom: H10, charge: 0.0}, {res: LG1,
+      atom: H11, charge: 0.0}, {res: LG1, atom: H12, charge: 0.0}, {res: LG1, atom: H13,
+      charge: 0.0}, {res: LG1, atom: H14, charge: 0.0}, {res: LG1, atom: H15, charge: 0.0},
+    {res: LG1, atom: H6, charge: 0.37}, {res: LG1, atom: H16, charge: 0.0}, {res: LG1,
+      atom: H17, charge: 0.0}, {res: LG1, atom: H18, charge: 0.0}, {res: LG1, atom: H19,
+      charge: 0.0}, {res: LG1, atom: H20, charge: 0.0}, {res: LG1, atom: H21, charge: 0.0},
+    {res: LG1, atom: H22, charge: 0.0}, {res: LG1, atom: H1, charge: 0.15}, {res: LG1,
+      atom: H2, charge: 0.15}, {res: LG1, atom: H3, charge: 0.15}, {res: LG1, atom: H4,
+      charge: 0.15}, {res: LG1, atom: H5, charge: 0.15}]
+cartbonded:
+  residue_params:
+    LG1:
+      length_parameters: [{atm1: C1, atm2: C11, x0: 1.5181932657764787, K: 300.0,
+          type: 0}, {atm1: C1, atm2: C2, x0: 1.4016548709598495, K: 300.0, type: 0},
+        {atm1: C1, atm2: C6, x0: 1.399856001353454, K: 300.0, type: 0}, {atm1: C11,
+          atm2: C7, x0: 1.5275258269993766, K: 300.0, type: 0}, {atm1: C11, atm2: H7,
+          x0: 1.0981026010811168, K: 300.0, type: 0}, {atm1: C11, atm2: H8, x0: 1.091163012806292,
+          K: 300.0, type: 0}, {atm1: C7, atm2: C10, x0: 1.3568709658382336, K: 300.0,
+          type: 0}, {atm1: C7, atm2: N1, x0: 1.4132418943667702, K: 300.0, type: 0},
+        {atm1: C10, atm2: C12, x0: 1.5274577686521893, K: 300.0, type: 0}, {atm1: C10,
+          atm2: C9, x0: 1.490608234184456, K: 300.0, type: 0}, {atm1: C12, atm2: C13,
+          x0: 1.533223512252768, K: 300.0, type: 0}, {atm1: C12, atm2: C14, x0: 1.5363959802313039,
+          K: 300.0, type: 0}, {atm1: C12, atm2: H9, x0: 1.0966762825463594, K: 300.0,
+          type: 0}, {atm1: C13, atm2: H10, x0: 1.0927712845171234, K: 300.0, type: 0},
+        {atm1: C13, atm2: H11, x0: 1.0951094074469312, K: 300.0, type: 0}, {atm1: C13,
+          atm2: H12, x0: 1.0958821951086983, K: 300.0, type: 0}, {atm1: C14, atm2: H13,
+          x0: 1.0949722993240185, K: 300.0, type: 0}, {atm1: C14, atm2: H14, x0: 1.0948245367424059,
+          K: 300.0, type: 0}, {atm1: C14, atm2: H15, x0: 1.0958877452210782, K: 300.0,
+          type: 0}, {atm1: C9, atm2: O2, x0: 1.2273710589482965, K: 300.0, type: 0},
+        {atm1: C9, atm2: N2, x0: 1.3537027538728468, K: 300.0, type: 0}, {atm1: N2,
+          atm2: C8, x0: 1.3610418315387094, K: 300.0, type: 0}, {atm1: N2, atm2: H6,
+          x0: 1.0074306117960503, K: 300.0, type: 0}, {atm1: C8, atm2: O1, x0: 1.2275271961588814,
+          K: 300.0, type: 0}, {atm1: C8, atm2: N1, x0: 1.391720659050644, K: 300.0,
+          type: 0}, {atm1: N1, atm2: C15, x0: 1.4690609484628416, K: 300.0, type: 0},
+        {atm1: C15, atm2: O3, x0: 1.424863211634454, K: 300.0, type: 0}, {atm1: C15,
+          atm2: H16, x0: 1.090279629262135, K: 300.0, type: 0}, {atm1: C15, atm2: H17,
+          x0: 1.0947488117175168, K: 300.0, type: 0}, {atm1: O3, atm2: C16, x0: 1.4199698182634852,
+          K: 300.0, type: 0}, {atm1: C16, atm2: C17, x0: 1.5157521325193888, K: 300.0,
+          type: 0}, {atm1: C16, atm2: H18, x0: 1.0944501719277766, K: 300.0, type: 0},
+        {atm1: C16, atm2: H19, x0: 1.0956554782203975, K: 300.0, type: 0}, {atm1: C17,
+          atm2: H20, x0: 1.0954933148001273, K: 300.0, type: 0}, {atm1: C17, atm2: H21,
+          x0: 1.0930943234850286, K: 300.0, type: 0}, {atm1: C17, atm2: H22, x0: 1.0944559098895263,
+          K: 300.0, type: 0}, {atm1: C2, atm2: C3, x0: 1.3952366714045836, K: 300.0,
+          type: 0}, {atm1: C2, atm2: H1, x0: 1.0876688326515855, K: 300.0, type: 0},
+        {atm1: C3, atm2: C4, x0: 1.3921155539963197, K: 300.0, type: 0}, {atm1: C3,
+          atm2: H2, x0: 1.0875699181044778, K: 300.0, type: 0}, {atm1: C4, atm2: C5,
+          x0: 1.3931547922880718, K: 300.0, type: 0}, {atm1: C4, atm2: H3, x0: 1.0878584590180098,
+          K: 300.0, type: 0}, {atm1: C5, atm2: C6, x0: 1.3970273974388858, K: 300.0,
+          type: 0}, {atm1: C5, atm2: H4, x0: 1.0869296966243505, K: 300.0, type: 0},
+        {atm1: C6, atm2: H5, x0: 1.0873325634374598, K: 300.0, type: 0}]
+      angle_parameters: [{atm1: C11, atm2: C1, atm3: C2, x0: 2.0825916044282073, K: 80.0,
+          type: 1}, {atm1: C11, atm2: C1, atm3: C6, x0: 2.1243665679180483, K: 80.0,
+          type: 1}, {atm1: C2, atm2: C1, atm3: C6, x0: 2.0756971990757522, K: 80.0,
+          type: 1}, {atm1: C1, atm2: C11, atm3: C7, x0: 1.991344407051925, K: 80.0,
+          type: 1}, {atm1: C1, atm2: C11, atm3: H7, x0: 1.942044088216428, K: 80.0,
+          type: 1}, {atm1: C1, atm2: C11, atm3: H8, x0: 1.8428076709160732, K: 80.0,
+          type: 1}, {atm1: C7, atm2: C11, atm3: H7, x0: 1.8979719253983318, K: 80.0,
+          type: 1}, {atm1: C7, atm2: C11, atm3: H8, x0: 1.9757328261289557, K: 80.0,
+          type: 1}, {atm1: H7, atm2: C11, atm3: H8, x0: 1.8053081226782044, K: 80.0,
+          type: 1}, {atm1: C1, atm2: C2, atm3: C3, x0: 2.100304108478538, K: 80.0,
+          type: 1}, {atm1: C1, atm2: C2, atm3: H1, x0: 2.1041022323380107, K: 80.0,
+          type: 1}, {atm1: C3, atm2: C2, atm3: H1, x0: 2.0785888069368577, K: 80.0,
+          type: 1}, {atm1: C1, atm2: C6, atm3: C5, x0: 2.107095937698496, K: 80.0,
+          type: 1}, {atm1: C1, atm2: C6, atm3: H5, x0: 2.118519156265902, K: 80.0,
+          type: 1}, {atm1: C5, atm2: C6, atm3: H5, x0: 2.0574705651934044, K: 80.0,
+          type: 1}, {atm1: C11, atm2: C7, atm3: C10, x0: 2.114234902926601, K: 80.0,
+          type: 1}, {atm1: C11, atm2: C7, atm3: N1, x0: 2.0598528997563177, K: 80.0,
+          type: 1}, {atm1: C10, atm2: C7, atm3: N1, x0: 2.108825154123463, K: 80.0,
+          type: 1}, {atm1: C7, atm2: C10, atm3: C12, x0: 2.2286165090653935, K: 80.0,
+          type: 1}, {atm1: C7, atm2: C10, atm3: C9, x0: 2.059664706403723, K: 80.0,
+          type: 1}, {atm1: C12, atm2: C10, atm3: C9, x0: 1.9948892763072696, K: 80.0,
+          type: 1}, {atm1: C7, atm2: N1, atm3: C8, x0: 2.1206330125192205, K: 80.0,
+          type: 1}, {atm1: C7, atm2: N1, atm3: C15, x0: 2.118020531248926, K: 80.0,
+          type: 1}, {atm1: C8, atm2: N1, atm3: C15, x0: 2.031062343024027, K: 80.0,
+          type: 1}, {atm1: C10, atm2: C12, atm3: C13, x0: 1.9708222722788977, K: 80.0,
+          type: 1}, {atm1: C10, atm2: C12, atm3: C14, x0: 1.9687635267250199, K: 80.0,
+          type: 1}, {atm1: C10, atm2: C12, atm3: H9, x0: 1.8962012832738824, K: 80.0,
+          type: 1}, {atm1: C13, atm2: C12, atm3: C14, x0: 1.9670396773697199, K: 80.0,
+          type: 1}, {atm1: C13, atm2: C12, atm3: H9, x0: 1.8240055802447965, K: 80.0,
+          type: 1}, {atm1: C14, atm2: C12, atm3: H9, x0: 1.8232687808602075, K: 80.0,
+          type: 1}, {atm1: C10, atm2: C9, atm3: O2, x0: 2.1429866872797714, K: 80.0,
+          type: 1}, {atm1: C10, atm2: C9, atm3: N2, x0: 2.034390923754945, K: 80.0,
+          type: 1}, {atm1: O2, atm2: C9, atm3: N2, x0: 2.105455079310908, K: 80.0,
+          type: 1}, {atm1: C12, atm2: C13, atm3: H10, x0: 1.968182726765355, K: 80.0,
+          type: 1}, {atm1: C12, atm2: C13, atm3: H11, x0: 1.9265592676717278, K: 80.0,
+          type: 1}, {atm1: C12, atm2: C13, atm3: H12, x0: 1.9386625324125784, K: 80.0,
+          type: 1}, {atm1: H10, atm2: C13, atm3: H11, x0: 1.8631520832606059, K: 80.0,
+          type: 1}, {atm1: H10, atm2: C13, atm3: H12, x0: 1.8852188247935202, K: 80.0,
+          type: 1}, {atm1: H11, atm2: C13, atm3: H12, x0: 1.8782034143017037, K: 80.0,
+          type: 1}, {atm1: C12, atm2: C14, atm3: H13, x0: 1.9185783311758358, K: 80.0,
+          type: 1}, {atm1: C12, atm2: C14, atm3: H14, x0: 1.9563692534659318, K: 80.0,
+          type: 1}, {atm1: C12, atm2: C14, atm3: H15, x0: 1.9655934788777354, K: 80.0,
+          type: 1}, {atm1: H13, atm2: C14, atm3: H14, x0: 1.87072843473801, K: 80.0,
+          type: 1}, {atm1: H13, atm2: C14, atm3: H15, x0: 1.8585009727897241, K: 80.0,
+          type: 1}, {atm1: H14, atm2: C14, atm3: H15, x0: 1.889092807378718, K: 80.0,
+          type: 1}, {atm1: C9, atm2: N2, atm3: C8, x0: 2.207484842689073, K: 80.0,
+          type: 1}, {atm1: C9, atm2: N2, atm3: H6, x0: 2.0459126994147336, K: 80.0,
+          type: 1}, {atm1: C8, atm2: N2, atm3: H6, x0: 2.0233296925855315, K: 80.0,
+          type: 1}, {atm1: N2, atm2: C8, atm3: O1, x0: 2.0544411138931076, K: 80.0,
+          type: 1}, {atm1: N2, atm2: C8, atm3: N1, x0: 2.0235763571583463, K: 80.0,
+          type: 1}, {atm1: O1, atm2: C8, atm3: N1, x0: 2.2051640774981145, K: 80.0,
+          type: 1}, {atm1: N1, atm2: C15, atm3: O3, x0: 1.9593551451504698, K: 80.0,
+          type: 1}, {atm1: N1, atm2: C15, atm3: H16, x0: 1.9627683208738813, K: 80.0,
+          type: 1}, {atm1: N1, atm2: C15, atm3: H17, x0: 1.8841558768402131, K: 80.0,
+          type: 1}, {atm1: O3, atm2: C15, atm3: H16, x0: 1.8675386028469787, K: 80.0,
+          type: 1}, {atm1: O3, atm2: C15, atm3: H17, x0: 1.8896752806572485, K: 80.0,
+          type: 1}, {atm1: H16, atm2: C15, atm3: H17, x0: 1.8985057856823158, K: 80.0,
+          type: 1}, {atm1: C15, atm2: O3, atm3: C16, x0: 1.9978179664347757, K: 80.0,
+          type: 1}, {atm1: O3, atm2: C16, atm3: C17, x0: 1.9057699575420166, K: 80.0,
+          type: 1}, {atm1: O3, atm2: C16, atm3: H18, x0: 1.8688650207636552, K: 80.0,
+          type: 1}, {atm1: O3, atm2: C16, atm3: H19, x0: 1.9569146905356074, K: 80.0,
+          type: 1}, {atm1: C17, atm2: C16, atm3: H18, x0: 1.907460127460903, K: 80.0,
+          type: 1}, {atm1: C17, atm2: C16, atm3: H19, x0: 1.9427966600188196, K: 80.0,
+          type: 1}, {atm1: H18, atm2: C16, atm3: H19, x0: 1.8799277562871355, K: 80.0,
+          type: 1}, {atm1: C16, atm2: C17, atm3: H20, x0: 1.9247942812919705, K: 80.0,
+          type: 1}, {atm1: C16, atm2: C17, atm3: H21, x0: 1.9345389145971361, K: 80.0,
+          type: 1}, {atm1: C16, atm2: C17, atm3: H22, x0: 1.93795886946311, K: 80.0,
+          type: 1}, {atm1: H20, atm2: C17, atm3: H21, x0: 1.8992585731335128, K: 80.0,
+          type: 1}, {atm1: H20, atm2: C17, atm3: H22, x0: 1.8642788657864722, K: 80.0,
+          type: 1}, {atm1: H21, atm2: C17, atm3: H22, x0: 1.9012307145213905, K: 80.0,
+          type: 1}, {atm1: C2, atm2: C3, atm3: C4, x0: 2.097438604133367, K: 80.0,
+          type: 1}, {atm1: C2, atm2: C3, atm3: H2, x0: 2.0900525262519394, K: 80.0,
+          type: 1}, {atm1: C4, atm2: C3, atm3: H2, x0: 2.0956936660879077, K: 80.0,
+          type: 1}, {atm1: C3, atm2: C4, atm3: C5, x0: 2.0959687180192095, K: 80.0,
+          type: 1}, {atm1: C3, atm2: C4, atm3: H3, x0: 2.0956318374582033, K: 80.0,
+          type: 1}, {atm1: C5, atm2: C4, atm3: H3, x0: 2.091584544496489, K: 80.0,
+          type: 1}, {atm1: C4, atm2: C5, atm3: C6, x0: 2.089584963937566, K: 80.0,
+          type: 1}, {atm1: C4, atm2: C5, atm3: H4, x0: 2.0978946472719997, K: 80.0,
+          type: 1}, {atm1: C6, atm2: C5, atm3: H4, x0: 2.0957056793357403, K: 80.0,
+          type: 1}]
+      torsion_parameters: []
+      improper_parameters: []
+      hxltorsion_parameters: []

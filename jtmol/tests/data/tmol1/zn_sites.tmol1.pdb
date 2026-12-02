@@ -1,0 +1,30 @@
+ATOM      1  N   GLY A   1       0.000   0.000   0.000  1.00  0.00           N  
+ATOM      2  CA  GLY A   1       1.460   0.000   0.000  1.00  0.00           C  
+ATOM      3  C   GLY A   1       2.000   1.400   0.000  1.00  0.00           C  
+ATOM      4  O   GLY A   1       1.300   2.400   0.000  1.00  0.00           O  
+ATOM      5  HA2 GLY A   1       1.824  -0.535   0.877  1.00 30.00           H  
+ATOM      6  HA3 GLY A   1       1.824  -0.535  -0.876  1.00 30.00           H  
+ATOM      7  H1  GLY A   1      -0.334  -0.943   0.000  1.00 30.00           H  
+ATOM      8  H2  GLY A   1      -0.334   0.471   0.816  1.00 30.00           H  
+ATOM      9  H3  GLY A   1      -0.334   0.471  -0.816  1.00 30.00           H  
+ATOM     10  N   GLY A   2       3.300   1.500   0.000  1.00  0.00           N  
+ATOM     11  CA  GLY A   2       4.000   2.700   0.000  1.00  0.00           C  
+ATOM     12  C   GLY A   2       5.500   2.500   0.000  1.00  0.00           C  
+ATOM     13  O   GLY A   2       6.100   1.500   0.000  1.00  0.00           O  
+ATOM     14  H   GLY A   2       3.814   0.631   0.000  1.00 30.00           H  
+ATOM     15  HA2 GLY A   2       3.721   3.284  -0.877  1.00 30.00           H  
+ATOM     16  HA3 GLY A   2       3.721   3.284   0.876  1.00 30.00           H  
+ATOM     17  OXT GLY A   2       6.232   3.451   0.000  1.00  0.00           O  
+HETATM   18 ZN    ZN A   3       1.300   4.600   0.000  1.00  0.00          Zn  
+HETATM   19 ZN    ZN A   4      -0.170   3.450   1.071  1.00  0.00          Zn  
+HETATM   20 ZN    ZN A   5       7.980   0.820   0.000  1.00  0.00          Zn  
+HETATM   21 ZN    ZN A   6       8.110   4.130   0.000  1.00  0.00          Zn  
+CONECT    3   10                                                                
+CONECT    4   18   19                                                           
+CONECT   10    3                                                                
+CONECT   13   20                                                                
+CONECT   17   21                                                                
+CONECT   18    4                                                                
+CONECT   19    4                                                                
+CONECT   20   13                                                                
+CONECT   21   17                                                                

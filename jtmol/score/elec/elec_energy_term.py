@@ -2,11 +2,9 @@
 
 Port of :mod:`tmol.score.elec.elec_energy_term` to pure JAX. Unlike
 the upstream C++/CUDA implementation, which uses tiled shared-memory
-kernels, we express the pairwise sum as a dense
-``[max_n_atoms, max_n_atoms]`` matrix multiply-style reduction. That
-is perfectly adequate for the pose sizes the JAX port targets
-(single-ubiquitin class, ~1k atoms) and keeps the code compact and
-``jit`` / ``vmap``-safe.
+kernels, this term expresses the pairwise sum as a dense
+``[max_n_atoms, max_n_atoms]`` reduction, or as a sum over a neighbour
+list when ``use_neighbor_list`` is set. Both are ``jit`` / ``vmap``-safe.
 
 The term produces one score channel --
 :attr:`jtmol.score.score_types.ScoreType.fa_elec` -- and stores all
@@ -27,7 +25,7 @@ Setup pipeline (done once on the host, using numpy):
 
 Scoring (pure JAX, ``jit``-safe):
 
-1. Gather per-atom charges ``[P, N]`` from ``pbt.elec_partial_charge``.
+1. Gather per-atom charges ``[P, N]`` from the palette tables.
 2. Compute a ``[P, N, N]`` pair distance matrix from coords.
 3. Compute a ``[P, N, N]`` chemical-bond path-length matrix by
    combining the intra-residue path distances and the inter-residue
@@ -38,16 +36,16 @@ Scoring (pure JAX, ``jit``-safe):
 
 from __future__ import annotations
 
-from typing import Any, Optional, Tuple
+from typing import Any, Optional
 
 import jax
 import jax.numpy as jnp
 import numpy as np
 
 from jtmol.score.common.count_pair import (
-    connectivity_weight,  # noqa: F401
     pair_bonded_path_length_direct,
-    pose_atom_real_mask,
+    with_ligand_count_pair,
+    get_pose_atom_index,
 )
 from jtmol.score.common.neighbor_list import (
     _take_2d,
@@ -57,109 +55,14 @@ from jtmol.score.common.neighbor_list import (
 )
 from jtmol.score.elec.params import (
     ElecGlobalParams,
-    _cp_reps_dict,
-    _partial_charges_dict,
     atom_charges_for_pose_stack,
     elec_global_params_from_database,
-    representative_mapping_for_block_type,
+    palette_tables,
 )
 from jtmol.score.elec.potentials import elec_pair
 from jtmol.score.energy_term import EnergyTerm
 from jtmol.score.score_types import ScoreType
-from jtmol.types import pytree_dataclass
-
-
-# Max chemical-bond separation that matters for count-pair (anything
-# larger gets clamped to this; the weight function already returns 1.0
-# for > 4 so the clamp just keeps the integer arithmetic small).
-_MAX_COUNTPAIR_SEPARATION: int = 6
-
-
-# --------------------------------------------------------------------- #
-# Host-side packed-block-type setup                                      #
-# --------------------------------------------------------------------- #
-
-
-def _annotate_packed_block_types(
-    packed_block_types: Any, elec_db: Any
-) -> None:
-    """Attach the four elec-specific arrays to ``packed_block_types``.
-
-    Idempotent: if the attributes are already present we short-circuit.
-    The arrays are ``jnp`` so that later scoring can use them directly
-    without host->device transfers.
-
-    Attached attributes:
-
-    ``elec_partial_charge``
-        ``float32[n_types, max_n_atoms]``. Zero for non-real atom
-        slots and for atoms missing from the DB.
-
-    ``elec_inter_repr_path_distance``
-        ``int32[n_types, max_n_atoms, max_n_atoms]``. For a given
-        block type ``t``, position ``[a, b]`` holds the number of
-        chemical bonds between atom ``a`` on ``t`` and the count-pair
-        representative of atom ``b`` on ``t``. Used to compute the
-        inter-block count-pair separation by summing through
-        connection atoms on each side.
-
-    ``elec_intra_repr_path_distance``
-        ``int32[n_types, max_n_atoms, max_n_atoms]``. Holds
-        ``path_distance[repr[a], repr[b]]``; used directly as the
-        path length for atom pairs on the same block.
-    """
-
-    if hasattr(packed_block_types, "elec_partial_charge") and hasattr(
-        packed_block_types, "elec_inter_repr_path_distance"
-    ) and hasattr(packed_block_types, "elec_intra_repr_path_distance"):
-        return
-
-    partial_charges = _partial_charges_dict(elec_db)
-    cp_reps = _cp_reps_dict(elec_db)
-
-    n_types = int(packed_block_types.n_types)
-    max_n_atoms = int(packed_block_types.max_n_atoms)
-
-    charges = np.zeros((n_types, max_n_atoms), dtype=np.float32)
-    inter_rpd = np.zeros((n_types, max_n_atoms, max_n_atoms), dtype=np.int32)
-    intra_rpd = np.zeros((n_types, max_n_atoms, max_n_atoms), dtype=np.int32)
-
-    # Fall back to the PBT-packed path_distance if a block type has no
-    # ``path_distance`` attribute of its own.
-    packed_pd = np.asarray(packed_block_types.intrares_path_distance)
-
-    for i, bt in enumerate(packed_block_types.active_block_types):
-        # --- charges
-        from jtmol.score.elec.params import _charges_for_block_type
-
-        rc = _charges_for_block_type(bt, partial_charges)
-        charges[i, : rc.shape[0]] = rc
-
-        # --- representative mapping and path-distance tables
-        rep = representative_mapping_for_block_type(bt, cp_reps)
-        n = rep.shape[0]
-
-        pd = getattr(bt, "path_distance", None)
-        if pd is None:
-            pd = packed_pd[i, :n, :n]
-        pd = np.asarray(pd, dtype=np.int32)[:n, :n]
-
-        # inter_rpd[a, b] = pd[a, rep[b]]
-        inter_rpd[i, :n, :n] = pd[:, rep]
-        # intra_rpd[a, b] = pd[rep[a], rep[b]]
-        intra_rpd[i, :n, :n] = pd[rep][:, rep]
-
-    setattr(packed_block_types, "elec_partial_charge", jnp.asarray(charges))
-    setattr(
-        packed_block_types,
-        "elec_inter_repr_path_distance",
-        jnp.asarray(inter_rpd),
-    )
-    setattr(
-        packed_block_types,
-        "elec_intra_repr_path_distance",
-        jnp.asarray(intra_rpd),
-    )
+from jtmol.types import as_jnp, pytree_dataclass
 
 
 # --------------------------------------------------------------------- #
@@ -167,151 +70,20 @@ def _annotate_packed_block_types(
 # --------------------------------------------------------------------- #
 
 
-def _scatter_charges(
-    per_type_charges: np.ndarray,  # [T, A_bt] float32
-    block_type_ind: np.ndarray,  # [P, B]
-    block_coord_offset: np.ndarray,  # [P, B]
-    n_atoms_per_type: np.ndarray,  # [T]
-    n_poses: int,
-    max_n_atoms_per_pose: int,
-) -> np.ndarray:
-    """Host-side scatter of per-BT charges into a flat ``[P, N]`` array."""
-    out = np.zeros((n_poses, max_n_atoms_per_pose), dtype=np.float32)
-    for p in range(n_poses):
-        for b in range(block_type_ind.shape[1]):
-            t = int(block_type_ind[p, b])
-            if t < 0:
-                continue
-            n = int(n_atoms_per_type[t])
-            start = int(block_coord_offset[p, b])
-            out[p, start : start + n] = per_type_charges[t, :n]
-    return out
-
-
-def _scatter_pair_bondsep(
-    per_type_intra_rpd: np.ndarray,  # [T, A_bt, A_bt]
-    per_type_inter_rpd: np.ndarray,  # [T, A_bt, A_bt]
-    block_type_ind: np.ndarray,
-    block_coord_offset: np.ndarray,
-    n_atoms_per_type: np.ndarray,
-    inter_block_bondsep: np.ndarray,  # [P, B, B, C, C]
-    conn_atoms: np.ndarray,  # [T, max_n_conn]
-    n_conn_per_type: np.ndarray,  # [T]
-    n_poses: int,
-    max_n_atoms_per_pose: int,
-) -> np.ndarray:
-    """Build ``[P, N, N]`` bonded path-length matrix for every atom pair.
-
-    The algorithm tracks upstream's ``inter_block_separation``:
-
-    * **Same block** (``ra == rb``): distance is
-      ``intra_rpd[t_a][atom_a, atom_b]`` where ``t_a == t_b``.
-    * **Different blocks**: minimum over all connection atoms
-      ``ca`` on block A, ``cb`` on block B of
-
-          inter_rpd[t_a][ca_on_A, atom_a]
-          + inter_block_bondsep[p, ra, rb, ca, cb]
-          + inter_rpd[t_b][cb_on_B, atom_b]
-
-      clamped above by ``_MAX_COUNTPAIR_SEPARATION``.
-
-    The calculation is done in numpy because the per-pose layout is
-    static once the PoseStack has been built; we convert to a JAX
-    array before returning.
-    """
-    P = n_poses
-    N = max_n_atoms_per_pose
-    # Default: "far apart" -- connectivity_weight >= 1.0 region.
-    out = np.full((P, N, N), _MAX_COUNTPAIR_SEPARATION, dtype=np.int32)
-
-    B = block_type_ind.shape[1]
-    for p in range(P):
-        # Per-block metadata for this pose.
-        starts = block_coord_offset[p]
-        bti_p = block_type_ind[p]
-
-        # ---- intra-block fills
-        for b in range(B):
-            t = int(bti_p[b])
-            if t < 0:
-                continue
-            n = int(n_atoms_per_type[t])
-            s = int(starts[b])
-            out[p, s : s + n, s : s + n] = np.minimum(
-                per_type_intra_rpd[t, :n, :n], _MAX_COUNTPAIR_SEPARATION
-            )
-
-        # ---- inter-block fills (pairs of distinct blocks)
-        for ba in range(B):
-            ta = int(bti_p[ba])
-            if ta < 0:
-                continue
-            na = int(n_atoms_per_type[ta])
-            sa = int(starts[ba])
-            n_conn_a = int(n_conn_per_type[ta])
-            for bb in range(B):
-                if bb == ba:
-                    continue
-                tb = int(bti_p[bb])
-                if tb < 0:
-                    continue
-                nb = int(n_atoms_per_type[tb])
-                sb = int(starts[bb])
-                n_conn_b = int(n_conn_per_type[tb])
-                if n_conn_a == 0 or n_conn_b == 0:
-                    continue
-
-                # For each (ca, cb) pair, walk the triangle sum.
-                # block_type_inter_repr_path_distance is [T, A, A] and
-                # we index axis 1 by "conn_atom_index_on_bt".
-                best = np.full((na, nb), _MAX_COUNTPAIR_SEPARATION, dtype=np.int32)
-                for ca in range(n_conn_a):
-                    conn_atom_a = int(conn_atoms[ta, ca])
-                    if conn_atom_a < 0:
-                        continue
-                    # path from each atom on A to this connection
-                    # inter_rpd[ta, conn_atom_a, :] == pd[conn_atom_a, rep[:]]
-                    da = per_type_inter_rpd[ta, conn_atom_a, :na]
-                    for cb in range(n_conn_b):
-                        conn_atom_b = int(conn_atoms[tb, cb])
-                        if conn_atom_b < 0:
-                            continue
-                        db = per_type_inter_rpd[tb, conn_atom_b, :nb]
-                        link = int(inter_block_bondsep[p, ba, bb, ca, cb])
-                        # outer-sum, then elementwise min with `best`
-                        cand = (
-                            da[:, None]
-                            + link
-                            + db[None, :]
-                        )
-                        best = np.minimum(best, cand)
-                out[p, sa : sa + na, sb : sb + nb] = np.minimum(
-                    best, _MAX_COUNTPAIR_SEPARATION
-                )
-
-    return out
-
-
-def pair_bonded_path_length(
-    pose_stack: Any, packed_block_types: Any
-) -> jax.Array:
+def pair_bonded_path_length(pose_stack: Any, packed_block_types: Any, elec_db: Any) -> jax.Array:
     """Compute the ``[n_poses, max_n_atoms_per_pose, max_n_atoms_per_pose]``
     matrix of bonded path lengths.
 
     Thin wrapper around the jitted
     :func:`~jtmol.score.common.count_pair.pair_bonded_path_length_direct`
-    — which implements the same no-APSP elec path-length logic (use
+    - which implements the same no-APSP elec path-length logic (use
     ``inter_block_bondsep`` for the 1-hop connection link, and the
     rep-remapped per-BT tables for each atom's distance to the block's
     connection atom). Pure JAX on-device, so repeated setup calls for
     equivalently-shaped PoseStacks amortise the initial XLA compile.
     """
-    return pair_bonded_path_length_direct(
-        pose_stack,
-        packed_block_types,
-        packed_block_types.elec_intra_repr_path_distance,
-        packed_block_types.elec_inter_repr_path_distance,
-    )
+    _, intra, inter = palette_tables(packed_block_types, elec_db)
+    return pair_bonded_path_length_direct(pose_stack, packed_block_types, intra, inter)
 
 
 # --------------------------------------------------------------------- #
@@ -339,55 +111,12 @@ def _pairwise_distance(coords: jax.Array) -> jax.Array:
     return dist
 
 
-def _atom_is_real_mask(
-    pose_stack: Any, packed_block_types: Any
-) -> jax.Array:
+def _atom_is_real_mask(pose_stack: Any, packed_block_types: Any) -> jax.Array:
     """Boolean ``[P, N]`` mask of real (non-padding) atoms.
 
-    Thin JAX-on-device wrapper around
-    :func:`~jtmol.score.common.count_pair.pose_atom_real_mask`. Runs
-    through ``jit`` so repeated calls with the same pose-stack shape
-    amortise the trace.
+    Computed on the host, where nothing is compiled for the pose's shapes.
     """
-    bti = jnp.asarray(pose_stack.block_type_ind, dtype=jnp.int32)
-    offsets = jnp.asarray(pose_stack.block_coord_offset, dtype=jnp.int32)
-    n_atoms_per_type = jnp.asarray(packed_block_types.n_atoms, dtype=jnp.int32)
-    return pose_atom_real_mask(
-        bti, offsets, n_atoms_per_type, int(pose_stack.coords.shape[1])
-    )
-
-
-def elec_pose_score(
-    coords: jax.Array,  # [P, N, 3] float32
-    charges: jax.Array,  # [P, N] float32
-    bonded_path_length: jax.Array,  # [P, N, N] int32
-    real_atom_mask: jax.Array,  # [P, N] bool
-    global_params: ElecGlobalParams,
-) -> jax.Array:
-    """Whole-pose elec score, ``[P]`` float32.
-
-    All inputs are JAX arrays; this function is ``jit``-safe and
-    differentiable in ``coords``.
-    """
-
-    # Pairwise distances and charges.
-    dist = _pairwise_distance(coords)  # [P, N, N]
-    e_i = charges[:, :, None]  # [P, N, 1]
-    e_j = charges[:, None, :]  # [P, 1, N]
-
-    E_pair = elec_pair(dist, e_i, e_j, bonded_path_length, global_params)
-
-    # Mask: keep only (i < j) with both atoms real. This way each pair
-    # contributes exactly once and padding atoms contribute zero.
-    n = dist.shape[-1]
-    iu = jnp.arange(n)[:, None] < jnp.arange(n)[None, :]
-    realm = real_atom_mask[:, :, None] & real_atom_mask[:, None, :]
-    mask = iu[None, :, :] & realm
-    # Preserve ``E_pair``'s dtype instead of pinning to float32 —
-    # see note in ``__call__`` below about float64 gradchecks.
-    E_pair = jnp.where(mask, E_pair, jnp.asarray(0.0, dtype=E_pair.dtype))
-
-    return jnp.sum(E_pair, axis=(-1, -2))
+    return as_jnp(get_pose_atom_index(pose_stack, packed_block_types)[2])
 
 
 # --------------------------------------------------------------------- #
@@ -406,7 +135,7 @@ class _ElecState:
 
     # [P, N] float32 partial charges, zero at padding slots.
     charges: jax.Array
-    # [P, N, N] int32 bonded path length; defaults to _MAX_COUNTPAIR_SEPARATION
+    # [P, N, N] int32 bonded path length, the maximum count-pair separation
     # for cross-block pairs that can't be reached within the cutoff.
     bonded_path_length: jax.Array
     # [P, N] bool real-atom mask.
@@ -457,55 +186,19 @@ class ElecEnergyTerm(EnergyTerm):
         # terms also lets sfxn-level toggling be one number.
         neighbor_list_cutoff: float = 6.0,
     ):
-        # ``param_db`` may be either a ParameterDatabase (preferred, matches
-        # the EnergyTerm base) or an ElecDatabase directly (legacy). Retain
-        # both shapes so this term slots into the shared ScoreFunction
-        # registry while still being usable standalone in tests.
-        if hasattr(param_db, "scoring"):
-            super().__init__(param_db)
-            self.elec_db = param_db.scoring.elec
-        else:
-            super().__init__(param_db=None)
-            self.elec_db = param_db
-        self.global_params: ElecGlobalParams = elec_global_params_from_database(
-            self.elec_db
-        )
+        super().__init__(param_db)
+        self.elec_db = param_db.scoring.elec
+        self.global_params: ElecGlobalParams = elec_global_params_from_database(self.elec_db)
         self.use_neighbor_list = bool(use_neighbor_list)
         self.neighbor_list_cutoff = float(neighbor_list_cutoff)
-
-    # ---- class-level metadata ---------------------------------------
-
-    @classmethod
-    def class_name(cls) -> str:
-        return "Elec"
-
-    @classmethod
-    def score_types(cls) -> Tuple[ScoreType, ...]:
-        return (ScoreType.fa_elec,)
 
     def score_types_provided(self) -> list[ScoreType]:
         return [ScoreType.fa_elec]
 
-    def n_bodies(self) -> int:
-        return 2
-
     # ---- setup ------------------------------------------------------
 
-    def setup_block_type(self, block_type: Any) -> None:  # noqa: D401 - keep
-        """No-op; elec annotations are batched at the PBT level."""
-        return
-
-    def setup_packed_block_types(self, packed_block_types: Any) -> None:
-        """Annotate the PBT with charges and count-pair path tables.
-
-        Kept public so callers that pre-build a shared PBT palette
-        (e.g. the factor-graph minimizer) can hoist this work out of
-        the per-pose setup. Idempotent.
-        """
-        _annotate_packed_block_types(packed_block_types, self.elec_db)
-
     def setup_for_pose_stack(
-        self, pose_stack: Any, pbt: Optional[Any] = None
+        self, pose_stack: Any, pbt: Optional[Any] = None, *, bonded_path_length: Any = None
     ) -> _ElecState:
         """Precompute per-pose charges + path-length matrix + atom mask.
 
@@ -513,14 +206,21 @@ class ElecEnergyTerm(EnergyTerm):
         independent -- it depends only on the block types laid out on
         the pose, not on the coordinates -- so it can be reused across
         a trajectory of ``coords_override`` values.
+
+        ``bonded_path_length`` replaces the ``[P, N, N]`` count-pair matrix
+        in the returned state. A caller that takes the separations of its
+        own pair list from elsewhere passes a placeholder and skips the
+        O(N²) build.
         """
         if pbt is None:
             pbt = pose_stack.packed_block_types
-        if not hasattr(pbt, "elec_partial_charge"):
-            self.setup_packed_block_types(pbt)
-
         charges = atom_charges_for_pose_stack(pose_stack, pbt, self.elec_db)
-        bpl = pair_bonded_path_length(pose_stack, pbt)
+        bpl = bonded_path_length
+        if bpl is None:
+            bpl = pair_bonded_path_length(pose_stack, pbt, self.elec_db)
+            bpl = with_ligand_count_pair(
+                pose_stack, pbt, self.param_db.scoring.genbonded.rosetta_typed, bpl
+            )
         mask = _atom_is_real_mask(pose_stack, pbt)
 
         gp = self.global_params
@@ -587,9 +287,7 @@ class ElecEnergyTerm(EnergyTerm):
         rebuilding a :class:`PoseStack` around the candidate array.
         """
 
-        coords = (
-            coords_override if coords_override is not None else pose_stack.coords
-        )
+        coords = coords_override if coords_override is not None else pose_stack.coords
 
         if self.use_neighbor_list and term_state.edge_i is not None:
             return self._call_edge_list(coords, term_state)
@@ -604,9 +302,7 @@ class ElecEnergyTerm(EnergyTerm):
         # :class:`_ElecState` exposes directly.
         e_i = term_state.charges[:, :, None]
         e_j = term_state.charges[:, None, :]
-        E_pair = elec_pair(
-            dist, e_i, e_j, term_state.bonded_path_length, term_state
-        )
+        E_pair = elec_pair(dist, e_i, e_j, term_state.bonded_path_length, term_state)
 
         # Mask: upper triangle (each pair once) with both atoms real.
         n = dist.shape[-1]
@@ -620,16 +316,14 @@ class ElecEnergyTerm(EnergyTerm):
         E_pair = jnp.where(mask, E_pair, jnp.asarray(0.0, dtype=E_pair.dtype))
 
         # Preserve the working precision rather than casting back to
-        # float32. Production callers feed float32 coords and will see
-        # float32 scores as before; gradcheck callers feed float64 and
+        # float32. Callers that feed float32 coords get float32
+        # scores; gradcheck callers feed float64 and
         # get float64 out, which is what the FD loop needs to avoid
         # ~1e-3 truncation noise on ``dE/dx ~ O(1)``.
         score = jnp.sum(E_pair, axis=(-1, -2))
         return {ScoreType.fa_elec: score}
 
-    def _call_edge_list(
-        self, coords: jax.Array, s: _ElecState
-    ) -> dict[ScoreType, jax.Array]:
+    def _call_edge_list(self, coords: jax.Array, s: _ElecState) -> dict[ScoreType, jax.Array]:
         """Edge-list variant of :meth:`_call_neighbor_list`: the same
         ``elec_pair`` math over a flat, padding-free ``[E]`` half edge list
         built once at setup (no ``[P, N, max_nbr]`` intermediate, no mask)."""
@@ -674,7 +368,7 @@ class ElecEnergyTerm(EnergyTerm):
         e_i = s.charges[:, :, None]  # [P, N, 1]
         e_j = _take_2d(s.charges, nbr_idx)  # [P, N, max_nbr]
 
-        # bpl_neighbor was gathered host-side in setup so we can pass it
+        # bpl_neighbor was gathered host-side in setup and goes
         # straight to ``elec_pair`` at the NL layout.
         E_pair = elec_pair(dist, e_i, e_j, s.bpl_neighbor, s)
 
@@ -691,6 +385,5 @@ class ElecEnergyTerm(EnergyTerm):
 
 __all__ = [
     "ElecEnergyTerm",
-    "elec_pose_score",
     "pair_bonded_path_length",
 ]

@@ -12,7 +12,7 @@ preserved verbatim; only the execution model changes:
   parents in an earlier generation, and therefore can be refolded in
   parallel via ``vmap`` once the previous generation's HTs are in hand.
   When no pre-computed scan data is available, the implementation falls
-  back to a sequential ``jax.lax.fori_loop`` — still correct because
+  back to a sequential ``jax.lax.fori_loop`` - still correct because
   ``parent[i] < i`` for every non-root ``i``, but with no per-generation
   parallelism.
 * ``inverse_kin`` is fully vectorized with ``vmap`` since every atom's
@@ -21,13 +21,12 @@ preserved verbatim; only the execution model changes:
 
 **On derivatives.** The upstream C++ implements explicit ``bondDerivatives`` /
 ``jumpDerivatives`` routines using the Abe-Go trick so that a hand-written
-backward pass can avoid re-materializing rotation Jacobians. In JAX we get
-that same speedup automatically through ``jax.grad`` / ``jax.vjp``: the
-forward HT composition is differentiable end-to-end, so no manual adjoint
-code is needed. We intentionally do **not** port ``bondDerivatives`` /
-``jumpDerivatives`` — they would be redundant and would require us to run
-``jax.lax.scan`` backwards with a bespoke segmented scan. ``jax.grad`` does
-the right thing over ``forward_kin`` out of the box.
+backward pass can avoid re-materializing rotation Jacobians. Here
+``jax.grad`` / ``jax.vjp`` take that role: the forward HT composition is
+differentiable end-to-end, so there is no manual adjoint code.
+``bondDerivatives`` / ``jumpDerivatives`` are **not** ported; they would
+need ``jax.lax.scan`` run backwards with a segmented scan of its own, and
+``jax.grad`` over ``forward_kin`` gives the same derivatives.
 
 Conventions (matching the upstream C++ exactly):
 
@@ -46,23 +45,14 @@ Conventions (matching the upstream C++ exactly):
 
 from __future__ import annotations
 
-from functools import partial
 from typing import Optional, Tuple
 
 import jax
 import jax.numpy as jnp
 import numpy as np
 
-from jtmol.kinematics.datatypes import KinDOF, KinForest, NodeType
-
-# ---------------------------------------------------------------------------
-# NodeType integer codes — materialized as Python ints so they can serve as
-# ``lax.switch`` branch indices inside a traced function.
-# ---------------------------------------------------------------------------
-
-_ROOT = int(NodeType.root)
-_JUMP = int(NodeType.jump)
-_BOND = int(NodeType.bond)
+from jtmol.kinematics.datatypes import KinDOF, KinForest, KinForestScanData
+from jtmol.kinematics.scan_ordering import build_padded_gen_layout, construct_bfs_depth_scan_data
 
 # Numerical tolerance for singularity detection. Matches the 1e-6 threshold
 # used in common.hh's invBondTransform / invJumpTransform.
@@ -101,10 +91,10 @@ def bondTransform(dof4: jnp.ndarray) -> jnp.ndarray:
     # HT(row, col) assignments copied verbatim from common.hh lines 175-190.
     HT = jnp.array(
         [
-            [cth,             cpp * sth,                    spp * sth,                   0.0],
-            [-cpc * sth,      cpc * cpp * cth - spc * spp,  cpp * spc + cpc * cth * spp, 0.0],
-            [spc * sth,       -cpp * cth * spc - cpc * spp, cpc * cpp - cth * spc * spp, 0.0],
-            [d * cth,         d * cpp * sth,                d * spp * sth,               1.0],
+            [cth, cpp * sth, spp * sth, 0.0],
+            [-cpc * sth, cpc * cpp * cth - spc * spp, cpp * spc + cpc * cth * spp, 0.0],
+            [spc * sth, -cpp * cth * spc - cpc * spp, cpc * cpp - cth * spc * spp, 0.0],
+            [d * cth, d * cpp * sth, d * spp * sth, 1.0],
         ],
         dtype=jnp.float64,
     )
@@ -121,9 +111,9 @@ def _euler_zyx_delta(si, sj, sk, ci, cj, ck) -> jnp.ndarray:
     # Rows 0..2, columns 0..2 of the 4x4 transform, filled per common.hh.
     return jnp.array(
         [
-            [cj * ck,        cj * sk,       -sj,    0.0],
-            [sj * sc - cs,   sj * ss + cc,  cj * si, 0.0],
-            [sj * cc + ss,   sj * cs - sc,  cj * ci, 0.0],
+            [cj * ck, cj * sk, -sj, 0.0],
+            [sj * sc - cs, sj * ss + cc, cj * si, 0.0],
+            [sj * cc + ss, sj * cs - sc, cj * ci, 0.0],
         ],
         dtype=jnp.float64,
     )
@@ -155,8 +145,12 @@ def jumpTransform(dof9: jnp.ndarray) -> jnp.ndarray:
 
     # HTdelta: the small-rotation correction + translation, bottom row is (RBx, RBy, RBz, 1).
     delta_rot = _euler_zyx_delta(
-        jnp.sin(rda), jnp.sin(rdb), jnp.sin(rdg),
-        jnp.cos(rda), jnp.cos(rdb), jnp.cos(rdg),
+        jnp.sin(rda),
+        jnp.sin(rdb),
+        jnp.sin(rdg),
+        jnp.cos(rda),
+        jnp.cos(rdb),
+        jnp.cos(rdg),
     )
     HTdelta = jnp.concatenate(
         [delta_rot, jnp.array([[RBx, RBy, RBz, 1.0]], dtype=jnp.float64)],
@@ -165,8 +159,12 @@ def jumpTransform(dof9: jnp.ndarray) -> jnp.ndarray:
 
     # HTglobal: the "user" rotation, no translation.
     global_rot = _euler_zyx_delta(
-        jnp.sin(ra), jnp.sin(rb), jnp.sin(rg),
-        jnp.cos(ra), jnp.cos(rb), jnp.cos(rg),
+        jnp.sin(ra),
+        jnp.sin(rb),
+        jnp.sin(rg),
+        jnp.cos(ra),
+        jnp.cos(rb),
+        jnp.cos(rg),
     )
     HTglobal = jnp.concatenate(
         [global_rot, jnp.array([[0.0, 0.0, 0.0, 1.0]], dtype=jnp.float64)],
@@ -193,9 +191,9 @@ def _local_transform(dof9: jnp.ndarray, doftype: jnp.ndarray) -> jnp.ndarray:
     return jax.lax.switch(
         doftype,
         (
-            _zero_bond_dof_to_ht,           # ROOT  -> identity
-            jumpTransform,                  # JUMP  -> full 9-DOF transform
-            lambda d: bondTransform(d[:4]), # BOND  -> only the first 4 DOFs matter
+            _zero_bond_dof_to_ht,  # ROOT  -> identity
+            jumpTransform,  # JUMP  -> full 9-DOF transform
+            lambda d: bondTransform(d[:4]),  # BOND  -> only the first 4 DOFs matter
         ),
         dof9,
     )
@@ -286,9 +284,7 @@ def invJumpTransform(HT: jnp.ndarray) -> jnp.ndarray:
     gamma = jnp.where(is_singular, gamma_sing, gamma_reg)
 
     zero = jnp.asarray(0.0, dtype=jnp.float64)
-    return jnp.stack([RBx, RBy, RBz, zero, zero, zero, alpha, beta, gamma]).astype(
-        jnp.float64
-    )
+    return jnp.stack([RBx, RBy, RBz, zero, zero, zero, alpha, beta, gamma]).astype(jnp.float64)
 
 
 # ---------------------------------------------------------------------------
@@ -317,7 +313,9 @@ def _ht_inv(HT: jnp.ndarray) -> jnp.ndarray:
     return out
 
 
-def _hts_from_frames(ori: jnp.ndarray, a: jnp.ndarray, b: jnp.ndarray, c: jnp.ndarray) -> jnp.ndarray:
+def _hts_from_frames(
+    ori: jnp.ndarray, a: jnp.ndarray, b: jnp.ndarray, c: jnp.ndarray
+) -> jnp.ndarray:
     """Build a homogeneous transform from an origin plus three frame atoms.
 
     Mirrors ``common::hts_from_frames``::
@@ -361,7 +359,7 @@ def _forward_kin_sequential_impl(
     using a ``lax.fori_loop``. Because a ``KinForest`` is topologically
     ordered (``parent[i] < i``), a single sequential pass suffices. Used
     when no generational scan data is available (e.g. when ``parent`` is
-    itself traced and we cannot pre-compute BFS depths).
+    itself traced and BFS depths cannot be pre-computed).
     """
     n = kindof_raw.shape[0]
 
@@ -395,12 +393,12 @@ def _forward_kin_generational_impl(
 ) -> jnp.ndarray:
     """Generational forward-kinematics routine using ``lax.scan``.
 
-    At each scan step we receive one generation's worth of atom indices
-    (padded to ``max_gen_size``) plus a boolean validity mask, gather
-    each atom's local HT and its parent's accumulated HT, compose them,
-    and scatter back into the HT buffer. Padding rows gather the root's
+    Each scan step receives one generation's worth of atom indices
+    (padded to ``max_gen_size``) plus a boolean validity mask, gathers
+    each atom's local HT and its parent's accumulated HT, composes them,
+    and scatters back into the HT buffer. Padding rows gather the root's
     HT (index 0), recompose it with the root's own local HT, and write
-    back into slot 0 — but because the composed value is masked against
+    back into slot 0 - but because the composed value is masked against
     the existing HTs[0] via ``jnp.where(valid, ...)``, the root's HT is
     left untouched.
 
@@ -421,71 +419,19 @@ def _forward_kin_generational_impl(
 
         # Gather local HTs and parent HTs for every atom in this generation.
         locals_g = local_hts[atoms_g]  # [max_gen_size, 4, 4]
-        parent_hts = HTs[parents_g]    # [max_gen_size, 4, 4]
+        parent_hts = HTs[parents_g]  # [max_gen_size, 4, 4]
 
-        # Compose local @ parent — row-vector convention.
+        # Compose local @ parent - row-vector convention.
         new_hts = jnp.einsum("gij,gjk->gik", locals_g, parent_hts)
 
         # Mask out padded rows so they don't clobber real HTs on scatter.
         existing = HTs[atoms_g]
-        to_write = jnp.where(
-            valid_g[:, None, None], new_hts, existing
-        )
+        to_write = jnp.where(valid_g[:, None, None], new_hts, existing)
         HTs_new = HTs.at[atoms_g].set(to_write)
         return HTs_new, None
 
     HTs, _ = jax.lax.scan(gen_step, HTs_init, (gen_atoms, gen_valid))
     return HTs
-
-
-def _maybe_build_gen_layout(
-    parent_array,
-) -> Optional[Tuple[np.ndarray, np.ndarray]]:
-    """Compute BFS-depth-based generational layout from a concrete parent
-    array. Returns ``None`` if ``parent_array`` is abstract/traced, in
-    which case the caller should fall back to the sequential path.
-    """
-    # Defer the import so we don't pay for it on every call; scan_ordering
-    # pulls in a fair bit of numpy machinery.
-    from jtmol.kinematics.scan_ordering import (
-        _compute_bfs_depth,
-        build_padded_gen_layout,
-    )
-
-    try:
-        parent_np = np.asarray(parent_array, dtype=np.int32)
-    except (
-        jax.errors.TracerArrayConversionError,
-        jax.errors.ConcretizationTypeError,
-        TypeError,
-    ):
-        return None
-
-    n = parent_np.shape[0]
-    if n == 0:
-        return (
-            np.zeros((0, 0), dtype=np.int32),
-            np.zeros((0, 0), dtype=bool),
-        )
-
-    depth = _compute_bfs_depth(parent_np)
-    # Sort atoms into generation-major / KFO-minor order, then build the
-    # per-generation boundary table and the padded 2D layout.
-    order = np.argsort(depth, kind="stable").astype(np.int32)
-    sorted_depth = depth[order]
-    max_depth = int(sorted_depth[-1])
-    n_gens = max_depth + 1
-
-    gens = np.zeros((n_gens + 1, 2), dtype=np.int32)
-    for g in range(n_gens + 1):
-        idx = int(np.searchsorted(sorted_depth, g, side="left"))
-        gens[g, 0] = idx
-        gens[g, 1] = idx
-    gens[n_gens, 0] = n
-    gens[n_gens, 1] = n
-
-    gen_atoms, gen_valid = build_padded_gen_layout(order, gens)
-    return gen_atoms, gen_valid
 
 
 def _forward_kin_dispatch(
@@ -495,7 +441,7 @@ def _forward_kin_dispatch(
     gen_atoms: Optional[jnp.ndarray],
     gen_valid: Optional[jnp.ndarray],
 ) -> jnp.ndarray:
-    """Shared body for ``forward_kin`` / ``forward_kin_hts``.
+    """Body of ``forward_kin``.
 
     Materializes the root transform, promotes inputs to the right
     dtypes, and picks the generational path when ``gen_atoms`` /
@@ -519,16 +465,12 @@ def _forward_kin_dispatch(
             jnp.asarray(gen_valid, dtype=jnp.bool_),
             root_transform_arr,
         )
-    return _forward_kin_sequential_impl(
-        parent, doftype, kindof_raw_j, root_transform_arr
-    )
+    return _forward_kin_sequential_impl(parent, doftype, kindof_raw_j, root_transform_arr)
 
 
 # JIT-compiled core dispatcher. ``gen_atoms`` / ``gen_valid`` come in as
 # JAX arrays (or None); the arg structure is static per traced call.
-_forward_kin_dispatch_jit = jax.jit(
-    _forward_kin_dispatch, static_argnames=()
-)
+_forward_kin_dispatch_jit = jax.jit(_forward_kin_dispatch)
 
 
 def forward_kin(
@@ -536,7 +478,7 @@ def forward_kin(
     kindof_raw: jnp.ndarray,
     root_transform: jnp.ndarray | None = None,
     *,
-    scan_data: Optional["jtmol.kinematics.datatypes.KinForestScanData"] = None,
+    scan_data: Optional[KinForestScanData] = None,
 ) -> jnp.ndarray:
     """DOFs -> Cartesian coordinates.
 
@@ -550,7 +492,7 @@ def forward_kin(
     When ``kinforest.parent`` is traced (e.g. ``forward_kin`` is called
     inside a user-level ``jit``), the generational layout cannot be
     computed at trace time and the routine falls back to the sequential
-    ``jax.lax.fori_loop`` path — still correct, just not
+    ``jax.lax.fori_loop`` path - still correct, just not
     generation-parallel.
 
     Parameters
@@ -575,28 +517,8 @@ def forward_kin(
         Atomic coordinates in KFO order.
     """
     gen_atoms, gen_valid = _resolve_gen_layout(kinforest, scan_data)
-    HTs = _forward_kin_dispatch_jit(
-        kinforest, kindof_raw, root_transform, gen_atoms, gen_valid
-    )
+    HTs = _forward_kin_dispatch_jit(kinforest, kindof_raw, root_transform, gen_atoms, gen_valid)
     return HTs[:, 3, :3]
-
-
-def forward_kin_hts(
-    kinforest: KinForest,
-    kindof_raw: jnp.ndarray,
-    root_transform: jnp.ndarray | None = None,
-    *,
-    scan_data: Optional["jtmol.kinematics.datatypes.KinForestScanData"] = None,
-) -> jnp.ndarray:
-    """Same as :func:`forward_kin` but returns the full HT stack ``[N, 4, 4]``.
-
-    Useful for derivative pipelines or when downstream code needs the local
-    basis at each atom.
-    """
-    gen_atoms, gen_valid = _resolve_gen_layout(kinforest, scan_data)
-    return _forward_kin_dispatch_jit(
-        kinforest, kindof_raw, root_transform, gen_atoms, gen_valid
-    )
 
 
 def _resolve_gen_layout(
@@ -606,46 +528,26 @@ def _resolve_gen_layout(
     """Return ``(gen_atoms, gen_valid)`` suitable for the generational
     scan, or ``(None, None)`` to fall back to the sequential path.
 
-    Resolution order:
-
-    1. If ``scan_data`` is supplied, build the padded layout from its
-       ``nodes`` / ``gens`` arrays.
-    2. Otherwise attempt to build a BFS-depth layout from
-       ``kinforest.parent``. If that array is still abstract (traced),
-       return ``(None, None)`` so the caller falls back to the
-       sequential fori_loop.
+    The layout comes from ``scan_data`` when supplied, otherwise from a
+    BFS-depth partition of ``kinforest.parent``. If either is abstract
+    (traced under a parent ``jit``) or the forest is empty, the caller falls
+    back to the sequential fori_loop.
     """
-    if scan_data is not None:
-        # Convert to numpy; scan_data.nodes / .gens are small int arrays
-        # and are cheap to fetch.
-        try:
-            nodes_np = np.asarray(scan_data.nodes, dtype=np.int32)
-            gens_np = np.asarray(scan_data.gens, dtype=np.int32)
-        except (
-            jax.errors.TracerArrayConversionError,
-            jax.errors.ConcretizationTypeError,
-            TypeError,
-        ):
-            # Can't materialize under a parent-jit; fall back.
-            return None, None
-        from jtmol.kinematics.scan_ordering import build_padded_gen_layout
-
-        gen_atoms, gen_valid = build_padded_gen_layout(nodes_np, gens_np)
-        return jnp.asarray(gen_atoms, dtype=jnp.int32), jnp.asarray(
-            gen_valid, dtype=jnp.bool_
-        )
-
-    layout = _maybe_build_gen_layout(kinforest.parent)
-    if layout is None:
+    try:
+        if scan_data is None:
+            scan_data = construct_bfs_depth_scan_data(np.asarray(kinforest.parent, dtype=np.int32))
+        nodes_np = np.asarray(scan_data.nodes, dtype=np.int32)
+        gens_np = np.asarray(scan_data.gens, dtype=np.int32)
+    except (
+        jax.errors.TracerArrayConversionError,
+        jax.errors.ConcretizationTypeError,
+        TypeError,
+    ):
         return None, None
-    gen_atoms, gen_valid = layout
+    gen_atoms, gen_valid = build_padded_gen_layout(nodes_np, gens_np)
     if gen_atoms.shape[0] == 0:
-        # Empty forest: fall back to sequential to avoid pathological
-        # scan shapes (n_gens == 0 arrays throw downstream).
         return None, None
-    return jnp.asarray(gen_atoms, dtype=jnp.int32), jnp.asarray(
-        gen_valid, dtype=jnp.bool_
-    )
+    return jnp.asarray(gen_atoms, dtype=jnp.int32), jnp.asarray(gen_valid, dtype=jnp.bool_)
 
 
 # ---------------------------------------------------------------------------
@@ -664,14 +566,11 @@ def _select_inverse(lclHT: jnp.ndarray, doftype: jnp.ndarray) -> jnp.ndarray:
     def _root(_ht):
         return jnp.zeros(9, dtype=jnp.float64)
 
-    def _jump(ht):
-        return invJumpTransform(ht)
-
     def _bond(ht):
         dof4 = invBondTransform(ht)
         return jnp.concatenate([dof4, jnp.zeros(5, dtype=jnp.float64)])
 
-    return jax.lax.switch(doftype, (_root, _jump, _bond), lclHT)
+    return jax.lax.switch(doftype, (_root, invJumpTransform, _bond), lclHT)
 
 
 def _inverse_kin_impl(
@@ -689,11 +588,11 @@ def _inverse_kin_impl(
     2. ``lclHT = HTs[i] @ ht_inv(HTs[parent[i]])`` and then
        ``invBondTransform`` / ``invJumpTransform`` per doftype.
 
-    Both passes are embarrassingly parallel across nodes, so we use ``vmap``.
+    Both passes are independent across nodes, so they run under ``vmap``.
     """
     # --- Pass 1: build global HT for every atom ---
     # Gather frame-atom positions. Invalid frame indices on the root node
-    # still produce finite numbers because we overwrite HTs[0] with identity
+    # still produce finite numbers because HTs[0] is overwritten with identity
     # below; the root's frame contribution is never consumed downstream.
     a = coords[frame_x]
     b = coords[frame_y]
@@ -711,7 +610,7 @@ def _inverse_kin_impl(
     return dofs
 
 
-@partial(jax.jit, static_argnames=())
+@jax.jit
 def inverse_kin(kinforest: KinForest, coords: jnp.ndarray) -> KinDOF:
     """Cartesian coordinates -> DOFs.
 
@@ -750,7 +649,6 @@ inverseKin = inverse_kin
 
 __all__ = [
     "forward_kin",
-    "forward_kin_hts",
     "inverse_kin",
     "inverseKin",
     "bondTransform",

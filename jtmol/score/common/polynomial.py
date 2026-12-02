@@ -34,7 +34,7 @@ def poly_v(x: Array, coeffs: Array) -> Array:
         return jnp.polyval(coeffs, x)
 
     # Batched Horner. Coefficients are in descending power order, so the
-    # leading coefficient drives ``y`` first and we iterate down to the
+    # leading coefficient drives ``y`` first and the loop runs down to the
     # constant term. ``coeffs[..., i]`` has the same batch shape as the
     # leading axes of ``x`` (up to broadcasting).
     n = coeffs.shape[-1]
@@ -63,10 +63,10 @@ def bound_poly(
         use case: one polynomial per pair gathered to a ``[P, D, A]``
         grid).
     xrange:
-        ``(x_lo, x_hi)`` — bounds of the polynomial's support. Scalar or
+        ``(x_lo, x_hi)`` - bounds of the polynomial's support. Scalar or
         broadcast-compatible ``[..., 2]`` array.
     ybound:
-        ``(y_lo, y_hi)`` — values to return when ``x`` falls outside
+        ``(y_lo, y_hi)`` - values to return when ``x`` falls outside
         ``xrange``.
 
     Returns

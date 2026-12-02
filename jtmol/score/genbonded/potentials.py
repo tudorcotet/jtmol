@@ -10,16 +10,16 @@ Energy forms (verbatim from upstream ``tmol/score/genbonded/potentials/potential
         + offset
 
   The header doc in ``potentials.hh`` describes ``cos(n*theta - phi_n)``
-  but the actual C++ ignores the per-period phase (currently all-zero in
-  the DB anyway). The ``offset`` is an additive constant, not a phase.
+  but the actual C++ ignores the per-period phase (all-zero in
+  the DB). The ``offset`` is an additive constant, not a phase.
 
 * **Improper torsion** (harmonic in the dihedral angle)::
 
       E = k * (theta - delta)^2
 
-Derivatives come from :func:`jax.grad` over these value functions —
+Derivatives come from :func:`jax.grad` over these value functions -
 the upstream ``_V_dV`` helpers bake the chain rule through
-``dihedral_angle`` into C++; we rely on JAX autodiff to do the same.
+``dihedral_angle`` into C++; JAX autodiff does the same here.
 """
 
 from __future__ import annotations

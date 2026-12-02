@@ -1,26 +1,13 @@
-"""Build a :class:`PoseStack` from a :mod:`biotite` structure.
+"""Conversion between biotite AtomArrays and PoseStacks.
 
-Upstream reference: ``tmol.io.pose_stack_from_biotite``. The torch
-version carries a fairly elaborate canonical-form-based pipeline that
-includes rebuilding missing side chains via the Dunbrack rotamer
-library; in the JAX port we only implement the minimal "iterate biotite
-residues, fill canonical coords, pack into a PoseStack" path. Missing
-side-chain reconstruction is intentionally out of scope -- callers that
-need it should fall back to the torch port.
-
-The primary entry point is :func:`pose_stack_from_biotite`. Helper
-getters mirror the upstream tmol naming convention:
-
-* :func:`canonical_ordering_for_biotite` -- the default canonical
-  ordering (biotite residues are string-keyed so there is no bespoke
-  mapping to build).
-* :func:`packed_block_types_for_biotite` -- the default
-  :class:`PackedBlockTypes`.
-* :func:`canonical_form_from_biotite` -- biotite ``AtomArray`` ->
-  canonical-form dict.
-
-Pure Python + numpy. No torch, no JAX required (we do call into the
-shared ``jtmol.pose.PoseStackBuilder`` which produces JAX arrays).
+Counterpart of ``tmol.io._pose_stack_from_biotite``:
+:func:`pose_stack_from_atom_array` and :func:`atom_array_from_pose_stack`.
+Residue and atom names are mapped into a canonical form
+(:func:`canonical_form_from_biotite`), from which
+``jtmol.io.pose_stack_construction`` picks residue types and builds missing
+hydrogens. The rotamer packer then rebuilds amino-acid side chains with
+missing heavy atoms and, unless ``no_optH`` is set, places the hydrogens
+whose position the input leaves open.
 """
 
 from __future__ import annotations
@@ -29,14 +16,16 @@ import logging
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import attr
+import biotite.structure as struc
 import numpy as np
 
+from jtmol.io.canonical_ordering import default_canonical_ordering, default_packed_block_types
 
 logger = logging.getLogger(__name__)
 
 
 # --------------------------------------------------------------------- #
-# BiotitePoseBuildContext (port of upstream PR #361 scaffold)            #
+# BiotitePoseBuildContext (upstream PR #361)                             #
 # --------------------------------------------------------------------- #
 
 
@@ -45,7 +34,7 @@ class BiotitePoseBuildContext:
     """Frozen container threaded through the biotite -> PoseStack pipeline.
 
     Mirrors the upstream ``tmol.io.pose_stack_from_biotite.BiotitePoseBuildContext``
-    dataclass introduced in PR #361. Holds the (possibly ligand-extended)
+    dataclass of PR #361. Holds the (possibly ligand-extended)
     chemical database + canonical-ordering + packed-block-types triple
     plus the structured canonical-form dict that
     :func:`pose_stack_from_canonical_form` consumes.
@@ -53,17 +42,16 @@ class BiotitePoseBuildContext:
     Fields
     ------
     chem_db:
-        :class:`jtmol.database.chemical.ChemicalDatabase` — extended
+        :class:`jtmol.database.chemical.ChemicalDatabase` - extended
         with ligand atom_types + residues if ``ligand_params_files``
         was supplied to :func:`build_context_from_biotite`.
     canonical_ordering:
-        :class:`jtmol.io.canonical_ordering.CanonicalOrdering`. The
-        scaffold uses the default 20-AA ordering even when ligands are
-        supplied — extending the ordering to include the ligand restype
-        is deferred to a follow-up (see ``jtmol/ligand/__init__.py``).
+        :class:`jtmol.io.canonical_ordering.CanonicalOrdering`: the
+        default ordering, extended by the residue types of the ligand
+        params files unless the caller supplied one.
     packed_block_types:
-        :class:`jtmol.pose.packed_block_types.PackedBlockTypes`.
-        Same caveat as ``canonical_ordering``.
+        :class:`jtmol.pose.packed_block_types.PackedBlockTypes`,
+        extended the same way.
     canonical_form:
         The canonical-form dict returned by
         :func:`canonical_form_from_biotite` (numpy arrays keyed by
@@ -83,103 +71,6 @@ class BiotitePoseBuildContext:
 
 
 # --------------------------------------------------------------------- #
-# Biotite import guard                                                   #
-# --------------------------------------------------------------------- #
-
-
-def _try_import_biotite():
-    """Return ``biotite.structure`` or ``None`` if biotite isn't installed."""
-    try:  # pragma: no cover - import guard
-        import biotite.structure as _biotite_structure  # noqa: F401
-
-        return _biotite_structure
-    except Exception:  # pragma: no cover
-        return None
-
-
-def _require_biotite():
-    mod = _try_import_biotite()
-    if mod is None:
-        raise ImportError(
-            "pose_stack_from_biotite requires the 'biotite' package; "
-            "install it with `pip install biotite` or `pip install 'tmol-jax[biotite]'`."
-        )
-    return mod
-
-
-# --------------------------------------------------------------------- #
-# Canonical-ordering / PackedBlockTypes helpers                          #
-# --------------------------------------------------------------------- #
-
-
-_CACHE: Dict[str, Any] = {}
-
-
-def canonical_ordering_for_biotite():
-    """Return the default :class:`CanonicalOrdering` for biotite inputs.
-
-    Biotite stores residue / atom names as strings, so we do not need a
-    bespoke integer-to-integer mapping the way OpenFold and RoseTTAFold2
-    do; the default canonical ordering already exposes the
-    string-indexed ``restypes_atom_index_mapping`` that downstream code
-    looks up atom indices through.
-    """
-    if "co" in _CACHE:
-        return _CACHE["co"]
-    from jtmol.io.canonical_ordering import default_canonical_ordering
-
-    co = default_canonical_ordering()
-    _CACHE["co"] = co
-    return co
-
-
-def packed_block_types_for_biotite():
-    """Return the default :class:`PackedBlockTypes` for biotite inputs."""
-    if "pbt" in _CACHE:
-        return _CACHE["pbt"]
-    from jtmol.io.canonical_ordering import default_packed_block_types
-
-    pbt = default_packed_block_types()
-    _CACHE["pbt"] = pbt
-    return pbt
-
-
-# --------------------------------------------------------------------- #
-# Per-residue iteration                                                  #
-# --------------------------------------------------------------------- #
-
-
-def _iter_biotite_residues(atoms: Any) -> List[Tuple[int, int]]:
-    """Return ``(start_idx, end_idx)`` atom-array slices, one per residue.
-
-    Follows the same residue-boundary detection biotite's own
-    ``get_residue_starts`` performs, but without requiring it to be
-    importable at module-load time (the top-level biotite import happens
-    inside this helper via :func:`_try_import_biotite`).
-    """
-    mod = _require_biotite()
-    starts = mod.get_residue_starts(atoms)
-    n_atoms = int(atoms.array_length())
-    ends = np.append(starts[1:], n_atoms)
-    return list(zip(starts.tolist(), ends.tolist()))
-
-
-def _lookup_canonical_atom_index(co: Any, res_name: str, atom_name: str) -> int:
-    """Return the canonical atom index for ``(res_name, atom_name)`` or -1."""
-    mapping = getattr(co, "restypes_atom_index_mapping", None)
-    if mapping is None:
-        return -1
-    res_mapping = mapping.get(res_name, None)
-    if res_mapping is None:
-        return -1
-    idx = res_mapping.get(atom_name, -1)
-    try:
-        return int(idx)
-    except (TypeError, ValueError):
-        return -1
-
-
-# --------------------------------------------------------------------- #
 # CanonicalForm construction                                             #
 # --------------------------------------------------------------------- #
 
@@ -193,8 +84,7 @@ def canonical_form_from_biotite(
     """Convert a biotite ``AtomArray`` / ``AtomArrayStack`` to a canonical-form dict.
 
     The returned dict mirrors the upstream :class:`tmol.io.canonical_form.CanonicalForm`
-    field layout, but uses plain numpy arrays since the JAX port of
-    :class:`CanonicalForm` is itself numpy-backed:
+    field layout as plain numpy arrays:
 
     * ``chain_id``        -- ``int32[n_poses, n_res]``
     * ``res_types``       -- ``int32[n_poses, n_res]``   (index into
@@ -207,12 +97,11 @@ def canonical_form_from_biotite(
     * ``atom_b_factor``   -- ``float32[n_poses, n_res, max_n_canonical_atoms]`` or None
     * ``res_not_connected`` -- ``bool[n_poses, n_res, 2]``
     """
-    mod = _require_biotite()
     if co is None:
-        co = canonical_ordering_for_biotite()
+        co = default_canonical_ordering()
 
     # Normalise AtomArrayStack -> single stack with shape [n_poses, ...]
-    if isinstance(biotite_structure, mod.AtomArrayStack):
+    if isinstance(biotite_structure, struc.AtomArrayStack):
         n_poses = int(biotite_structure.coord.shape[0])
         template = biotite_structure[0]
     else:
@@ -225,7 +114,8 @@ def canonical_form_from_biotite(
     }
     max_n_atoms = int(getattr(co, "max_n_canonical_atoms", 0) or 0)
 
-    res_slices = _iter_biotite_residues(template)
+    starts = struc.get_residue_starts(template, add_exclusive_stop=True).tolist()
+    res_slices = zip(starts[:-1], starts[1:])
 
     # Filter out residues whose 3lc isn't known to the canonical ordering.
     valid_residues: List[Tuple[int, int, str]] = []
@@ -241,9 +131,7 @@ def canonical_form_from_biotite(
     n_res = len(valid_residues)
 
     # Allocate outputs.
-    coords = np.full(
-        (n_poses, n_res, max(max_n_atoms, 1), 3), np.nan, dtype=np.float32
-    )
+    coords = np.full((n_poses, n_res, max(max_n_atoms, 1), 3), np.nan, dtype=np.float32)
     res_types = np.zeros((n_poses, n_res), dtype=np.int32)
     chain_id_int = np.zeros((n_poses, n_res), dtype=np.int32)
     chain_labels = np.empty((n_poses, n_res), dtype=object)
@@ -253,7 +141,7 @@ def canonical_form_from_biotite(
     ins_codes[:] = ""
 
     # Get biotite arrays in a shape-uniform way.
-    if isinstance(biotite_structure, mod.AtomArrayStack):
+    if isinstance(biotite_structure, struc.AtomArrayStack):
         all_coords = np.asarray(biotite_structure.coord, dtype=np.float32)
         # Annotations come from the template (they're identical across poses).
     else:
@@ -274,14 +162,10 @@ def canonical_form_from_biotite(
     has_occupancy = hasattr(template, "occupancy")
 
     b_factors = (
-        np.zeros((n_poses, n_res, max(max_n_atoms, 1)), dtype=np.float32)
-        if has_bfactor
-        else None
+        np.zeros((n_poses, n_res, max(max_n_atoms, 1)), dtype=np.float32) if has_bfactor else None
     )
     occupancy = (
-        np.ones((n_poses, n_res, max(max_n_atoms, 1)), dtype=np.float32)
-        if has_occupancy
-        else None
+        np.ones((n_poses, n_res, max(max_n_atoms, 1)), dtype=np.float32) if has_occupancy else None
     )
 
     chain_label_to_int: Dict[str, int] = {}
@@ -301,7 +185,7 @@ def canonical_form_from_biotite(
         # Map each atom of the residue into the canonical slot for res_name.
         for k in range(start, end):
             at_name = str(atom_names_arr[k])
-            canon_idx = _lookup_canonical_atom_index(co, res_name, at_name)
+            canon_idx = co.atom_index(res_name, at_name)
             if canon_idx < 0 or canon_idx >= max_n_atoms:
                 continue
             for p in range(n_poses):
@@ -322,12 +206,13 @@ def canonical_form_from_biotite(
                 res_not_connected[:, i, 1] = True
                 res_not_connected[:, i + 1, 0] = True
 
-    # Optional geometry-based missing-density break.
     if missing_density_distance_threshold > 0 and n_res > 1:
-        _break_connections_for_missing_density(
+        _break_polymer_gaps(
             res_not_connected,
-            chain_id_int,
+            chain_id_int[0],
+            [name for _, _, name in valid_residues],
             coords,
+            co,
             missing_density_distance_threshold,
         )
 
@@ -342,44 +227,126 @@ def canonical_form_from_biotite(
         "atom_b_factor": b_factors,
         "disulfides": None,
         "res_not_connected": res_not_connected,
+        "covalent_bonds": [_covalent_bonds_from_biotite(template, valid_residues, co)] * n_poses,
+        "metal_coordination": _declared_metal_bonds(template, valid_residues, co, n_poses),
     }
 
 
-def _break_connections_for_missing_density(
+def _covalent_bonds_from_biotite(template: Any, valid_residues, co: Any) -> List[tuple]:
+    """Bonds between residues that are not polymer bonds, as ``(residue, atom
+    name, residue, atom name)`` over the kept residues.
+
+    A polymer bond joins one residue's ``up`` atom to another's ``down``
+    atom. Bonds to hydrogens and to metals are not attachments. Pose
+    construction leaves a bond between two cysteine SG atoms to disulfide
+    detection.
+    """
+    bonds = getattr(template, "bonds", None)
+    ports = getattr(co, "polymer_conn_inds", None)
+    if bonds is None or ports is None:
+        return []
+    residue_of = np.full(len(template), -1, dtype=np.int64)
+    for i, (start, end, _) in enumerate(valid_residues):
+        residue_of[start:end] = i
+    classes = list(co.restype_io_equiv_classes)
+
+    def port(res_name: str, table) -> Optional[str]:
+        index = table[classes.index(res_name)]
+        return co.restypes_ordered_atom_names[res_name][index] if index >= 0 else None
+
+    def canonical(res_name: str, atom_name: str) -> str:
+        index = co.atom_index(res_name, atom_name)
+        return co.restypes_ordered_atom_names[res_name][index] if index >= 0 else atom_name
+
+    element = np.char.upper(template.element.astype(str))
+    # a bond to a metal is a coordination bond however the input types it
+    is_metal = _is_metal(template)
+    out = []
+    for a, b, bond_type in bonds.as_array():
+        ra, rb = int(residue_of[a]), int(residue_of[b])
+        if ra < 0 or rb < 0 or ra == rb or "H" in (element[a], element[b]):
+            continue
+        if is_metal[a] or is_metal[b]:
+            continue
+        if int(bond_type) == int(struc.BondType.COORDINATION):
+            continue
+        res_a, res_b = valid_residues[ra][2], valid_residues[rb][2]
+        name_a = canonical(res_a, str(template.atom_name[a]))
+        name_b = canonical(res_b, str(template.atom_name[b]))
+        if (
+            name_a == port(res_a, ports.up_atom_for_co_restype)
+            and name_b == port(res_b, ports.down_atom_for_co_restype)
+        ) or (
+            name_b == port(res_b, ports.up_atom_for_co_restype)
+            and name_a == port(res_a, ports.down_atom_for_co_restype)
+        ):
+            continue
+        out.append((ra, name_a, rb, name_b))
+    return out
+
+
+def _is_metal(template: Any) -> np.ndarray:
+    """Per atom, whether its element is one the metal table coordinates."""
+    from jtmol.database.chemical import metal_table
+
+    metals = [ion["element"].upper() for ion in metal_table()["ions"]]
+    return np.isin(np.char.upper(np.asarray(template.element, dtype=str)), metals)
+
+
+def _declared_metal_bonds(template, valid_residues, co, n_poses) -> np.ndarray:
+    """``(pose, metal residue, donor residue, donor canonical atom)`` for each
+    bond the input declares between a metal and another residue: a PDB's
+    CONECT record or a CIF's metalc row. The site is left to detection."""
+    if template.bonds is None or not len(valid_residues):
+        return np.zeros((0, 4), dtype=np.int64)
+    is_metal = _is_metal(template)
+    if not is_metal.any():
+        return np.zeros((0, 4), dtype=np.int64)
+    res_of_atom = np.full(template.array_length(), -1, dtype=np.int64)
+    for i_res, (start, end, _) in enumerate(valid_residues):
+        res_of_atom[start:end] = i_res
+    rows = set()
+    for atom1, atom2, _ in template.bonds.as_array():
+        if is_metal[atom2] and not is_metal[atom1]:
+            atom1, atom2 = atom2, atom1
+        if not is_metal[atom1] or is_metal[atom2]:
+            continue
+        metal, donor = int(res_of_atom[atom1]), int(res_of_atom[atom2])
+        if metal < 0 or donor < 0 or metal == donor:
+            continue
+        donor_atom = co.atom_index(valid_residues[donor][2], str(template.atom_name[atom2]))
+        if donor_atom >= 0:
+            rows.add((metal, donor, donor_atom))
+    return np.array(
+        [(p, *row) for p in range(n_poses) for row in sorted(rows)], dtype=np.int64
+    ).reshape(-1, 4)
+
+
+def _break_polymer_gaps(
     res_not_connected: np.ndarray,
-    chain_id_int: np.ndarray,
+    chain_id: np.ndarray,
+    res_names: Sequence[str],
     coords: np.ndarray,
+    co: Any,
     threshold: float,
 ) -> None:
-    """In-place: break adjacent-residue connections that are too far apart.
+    """In place: unbond neighbours whose connection atoms are too far apart.
 
-    For each consecutive (i, i+1) pair on the same chain still marked as
-    connected, take the minimum inter-atom distance across poses. If it
-    exceeds ``threshold`` Å, break the connection.
+    The test is upstream's: the last mainchain atom of residue ``i`` (C) and
+    the first of residue ``i + 1`` (N), further apart than ``threshold`` in
+    every pose. A pair with either atom unresolved stays bonded.
     """
-    n_res = int(res_not_connected.shape[1])
-    for i in range(n_res - 1):
-        if res_not_connected[0, i, 1] or res_not_connected[0, i + 1, 0]:
+    mainchain = co.restypes_mainchain_atoms
+    for i in range(len(res_names) - 1):
+        if chain_id[i] != chain_id[i + 1]:
             continue
-        if chain_id_int[0, i] != chain_id_int[0, i + 1]:
+        mc_i, mc_j = mainchain.get(res_names[i]), mainchain.get(res_names[i + 1])
+        if not mc_i or not mc_j:
             continue
-        min_dist = np.inf
-        for p in range(int(coords.shape[0])):
-            c_i = coords[p, i]
-            c_j = coords[p, i + 1]
-            valid_i = ~np.isnan(c_i[:, 0])
-            valid_j = ~np.isnan(c_j[:, 0])
-            if not valid_i.any() or not valid_j.any():
-                continue
-            ci = c_i[valid_i]
-            cj = c_j[valid_j]
-            diffs = ci[:, None, :] - cj[None, :, :]
-            pose_min = float(np.sqrt((diffs ** 2).sum(axis=-1)).min())
-            if pose_min < min_dist:
-                min_dist = pose_min
-            if min_dist <= threshold:
-                break
-        if min_dist > threshold:
+        up = coords[:, i, co.atom_index(res_names[i], mc_i[-1])]
+        down = coords[:, i + 1, co.atom_index(res_names[i + 1], mc_j[0])]
+        # NaN distances compare False, which keeps an unresolved pair bonded.
+        if np.all(np.linalg.norm(up - down, axis=-1) > threshold):
             res_not_connected[:, i, 1] = True
             res_not_connected[:, i + 1, 0] = True
 
@@ -387,45 +354,6 @@ def _break_connections_for_missing_density(
 # --------------------------------------------------------------------- #
 # End-to-end builder                                                     #
 # --------------------------------------------------------------------- #
-
-
-def _filter_supported_atoms_and_connectivity(
-    atoms: Any,
-    co: Any,
-    extra_known_residues: Sequence[str] = (),
-) -> Any:
-    """Drop residues whose 3-letter code is not in ``co`` or in
-    ``extra_known_residues``.
-
-    Scaffold port of the upstream helper of the same name. The upstream
-    version also prunes residues missing mainchain atoms and rewrites
-    inter-residue connectivity. The jtmol scaffold only does the 3lc
-    filter (which is what :func:`canonical_form_from_biotite` already
-    does implicitly via :func:`_lookup_canonical_atom_index`). It is
-    exposed as a standalone helper so the ligand path can ask "is this
-    PDB after-filtering still non-empty?" without re-running the full
-    canonical-form construction.
-
-    Mainchain-completeness pruning is **deferred**: it currently lives
-    inside ``canonical_form_from_biotite`` as an "atom drop" rather than
-    "residue drop". See ``# ponytail`` note below.
-    """
-    mod = _require_biotite()
-
-    known: set = set(getattr(co, "restype_io_equiv_classes", ()) or ())
-    known.update(extra_known_residues)
-
-    template = atoms[0] if isinstance(atoms, mod.AtomArrayStack) else atoms
-    res_names_arr = np.asarray(template.res_name)
-    keep = np.array(
-        [str(r) in known and str(r) != "HOH" for r in res_names_arr],
-        dtype=bool,
-    )
-    # ponytail: residue-level mainchain-completeness pruning deferred;
-    # upstream's version inspects each residue's mainchain set and drops
-    # the whole row if any mainchain atom is missing. Add when a
-    # parity-regression PDB demonstrates the need.
-    return atoms[..., keep]
 
 
 def _derived_types_for_param_db(
@@ -436,18 +364,11 @@ def _derived_types_for_param_db(
 ) -> Tuple[Any, Tuple[Any, ...], Tuple[str, ...]]:
     """Return ``(extended_chem_db, parsed_params_files, ligand_3lcs)``.
 
-    Pure scaffold: delegates to
-    :func:`jtmol.ligand.params_io.extend_db_from_yaml` and surfaces
-    the per-residue ``name3`` values so callers can extend their
-    canonical-ordering palettes.
-
-    Marked with a ``ponytail`` comment because the heavy version
-    upstream uses RDKit + SMARTS atom typing; this scaffold only
-    accepts pre-baked YAML and leaves the RDKit path explicitly
-    unsupported.
+    Delegates to :func:`jtmol.ligand.params_io.extend_db_from_yaml` and
+    returns the per-residue ``name3`` values so callers can extend their
+    canonical-ordering palettes. It reads ``.tmol`` YAML files and types
+    no atoms itself, so it does not need RDKit.
     """
-    # ponytail: RDKit-driven atom typing path skipped; see ligand/__init__.py
-    # for the deferred-work note.
     from jtmol.ligand.params_io import extend_db_from_yaml
 
     extended, parsed = extend_db_from_yaml(
@@ -470,13 +391,12 @@ def _extended_co_pbt_for_ligands(
     the ligand restypes parsed from ``parsed_files``.
 
     The protein half reproduces the default 20-AA (+ termini variant)
-    palette exactly; the ligand restypes are appended on top. Because the
-    generic-potential ligand atom types now live in ``chemical.yaml``
-    (upstream PR #361), the default patched chem-db already resolves them,
-    so building the ligand ``RefinedResidueType`` (icoors -> ideal coords)
+    palette exactly; the ligand restypes are appended on top. The
+    generic-potential ligand atom types are in ``chemical.yaml``
+    (upstream PR #361), so the default patched chem-db resolves them and
+    building the ligand ``RefinedResidueType`` (icoors -> ideal coords)
     and packing it needs no extra atom-type bookkeeping.
     """
-    from jtmol.chemical.constants import canonical_aa_3letter
     from jtmol.chemical.patched_chemdb import default_patched_chemdb
     from jtmol.chemical.restypes import _refined_from_raw
     from jtmol.io.canonical_ordering import CanonicalOrdering
@@ -486,11 +406,9 @@ def _extended_co_pbt_for_ligands(
 
     # Canonical ordering: default protein residues + ligand residues.
     patched = default_patched_chemdb()
-    canonical_set = set(canonical_aa_3letter)
-    protein_res = [
-        r for r in patched.residues
-        if getattr(r, "name3", None) in canonical_set
-    ]
+    base_pbt = PackedBlockTypes.default()
+    canonical_set = {bt.name3 for bt in base_pbt.active_block_types}
+    protein_res = [r for r in patched.residues if getattr(r, "name3", None) in canonical_set]
 
     class _MiniDb:
         __slots__ = ("residues",)
@@ -499,8 +417,7 @@ def _extended_co_pbt_for_ligands(
     mini.residues = tuple(protein_res) + tuple(ligand_raws)
     co = CanonicalOrdering.from_chemdb(mini)
 
-    # PackedBlockTypes: default 20-AA + variant palette, then ligands.
-    base_pbt = PackedBlockTypes.default()
+    # PackedBlockTypes: the default palette, then ligands.
     ligand_refined = [_refined_from_raw(r) for r in ligand_raws]
 
     # Carry per-atom partial charges (parsed from the ``.tmol`` elec
@@ -536,32 +453,27 @@ def build_context_from_biotite(
 ) -> "BiotitePoseBuildContext":
     """Build a :class:`BiotitePoseBuildContext` from a biotite structure.
 
-    The single seam where the ligand path plugs in. Mirrors the upstream
-    PR #361 signature:
+    The context for a structure whose ligands come from params files. The
+    signature follows upstream PR #361:
 
-    * ``ligand_params_files`` — list of ``.xtal-lig.mmff94.tmol`` YAML
+    * ``ligand_params_files`` - list of ``.xtal-lig.mmff94.tmol`` YAML
       files. When supplied, the returned context's ``chem_db`` is
-      extended with the parsed atom_types + residues. **RDKit-free.**
-    * ``prepare_ligands`` — when ``True``, upstream runs the
-      RDKit/SMARTS/dimorphite pipeline. jtmol does not vendor RDKit, so
-      this raises ``NotImplementedError`` and tells the caller to pre-
-      bake the YAML instead.
-    * ``ligand_ph`` / ``strict_atom_types`` — accepted for signature
-      parity. ``ligand_ph`` is unused without ``prepare_ligands=True``;
+      extended with the parsed atom_types + residues. Needs no RDKit.
+    * ``prepare_ligands`` - ``True`` raises ``NotImplementedError``. This
+      function reads params files only; :func:`build_context_from_atom_array`
+      prepares ligands.
+    * ``ligand_ph`` / ``strict_atom_types`` - ``ligand_ph`` is unused;
       ``strict_atom_types`` is forwarded to
       :func:`extend_db_from_yaml`.
     """
-    _require_biotite()
 
     if prepare_ligands:
-        # ponytail: RDKit-only; SMARTS atom typing + 3D bond perception
-        # have no JAX-friendly substitute, so we hard-fail with a clear
-        # message rather than silently degrade.
+        # This context reads params files only.
         raise NotImplementedError(
-            "prepare_ligands=True requires RDKit (SMARTS atom typing and "
-            "3D bond perception); jtmol does not vendor RDKit. Pre-bake "
-            "the ligand restype with upstream tmol and pass it via "
-            "ligand_params_files=[...]."
+            "build_context_from_biotite reads ligand params files and does "
+            "not prepare ligands. Call build_context_from_atom_array(..., "
+            "prepare_ligands=True), which needs RDKit and Open Babel "
+            "(pip install 'jtmol[ligand]'), or pass ligand_params_files=[...]."
         )
 
     parsed_files: Tuple[Any, ...] = ()
@@ -581,8 +493,8 @@ def build_context_from_biotite(
         co = canonical_ordering or ext_co
         pbt = packed_block_types or ext_pbt
     else:
-        co = canonical_ordering or canonical_ordering_for_biotite()
-        pbt = packed_block_types or packed_block_types_for_biotite()
+        co = canonical_ordering or default_canonical_ordering()
+        pbt = packed_block_types or default_packed_block_types()
 
     cf = canonical_form_from_biotite(
         biotite_structure,
@@ -604,46 +516,318 @@ def build_context_from_biotite(
     )
 
 
-def pose_stack_from_biotite(
+@attr.s(auto_attribs=True, frozen=True)
+class PoseBuildContext:
+    """What pose construction needs besides coordinates, for reuse across
+    structures that share the same prepared residues.
+
+    ``generated_names`` holds the names of the residue types added to the
+    default database.
+    """
+
+    canonical_ordering: Any
+    packed_block_types: Any
+    parameter_database: Any
+    fragment_definitions: Tuple[Any, ...] = ()
+    cut_covalent_partners: frozenset = frozenset()
+    generated_names: frozenset = frozenset()
+
+
+_LIGAND_HYDROGENS = ("names", "input", "rebuild")
+
+
+def _with_input_hydrogens(biotite_structure: Any, ph: float, chemdb: Any) -> Any:
+    """The structure with the atoms its residues outside ``chemdb`` declare
+    and lack: heavy atoms of the component at NaN, and hydrogens at ``ph``."""
+    from jtmol.io.protonation import (
+        _database_forms,
+        _with_atomworks_hydrogens,
+        _with_declared_atoms,
+    )
+
+    from jtmol.ligand._atomworks_compat import component_template
+
+    forms = _database_forms(chemdb)
+    structure = _with_atomworks_hydrogens(
+        _with_declared_atoms(biotite_structure, forms), ph=ph, forms=forms
+    )
+    # Upstream's reader hands preparation the component definitions of the
+    # input. Here they are the dictionary's, with its leaving-atom flags.
+    template = structure[0] if isinstance(structure, struc.AtomArrayStack) else structure
+    registry = {}
+    for name in sorted(set(template.res_name.tolist())):
+        component = component_template(name)
+        if component is not None:
+            registry[str(name).upper()] = component
+    if structure is biotite_structure:
+        structure = structure.copy()
+    structure._custom_ccd_registry = registry
+    return structure
+
+
+def build_context_from_atom_array(
+    biotite_structure: Any,
+    param_db: Optional[Any] = None,
+    prepare_ligands: bool = False,
+    ligand_ph: float = 7.4,
+    strict_atom_types: bool = False,
+    strict_ligands: bool = True,
+    ligand_params_files: Optional[Sequence[str]] = None,
+    chem_comp_types: Optional[dict] = None,
+    ligand_seed: Optional[int] = None,
+    ligand_hydrogens: str = "names",
+) -> PoseBuildContext:
+    """Build the structure-independent construction context.
+
+    Counterpart of ``tmol.io.build_context_from_atom_array``. With
+    ``prepare_ligands`` the residues of ``biotite_structure`` that the
+    database does not hold are parameterised by
+    :func:`jtmol.ligand.prepare_ligands` and added to a copy of ``param_db``.
+    The block types are the default palette, the metal ions and clusters the
+    structure holds, and every residue type preparation added.
+    """
+    if ligand_hydrogens not in _LIGAND_HYDROGENS:
+        raise ValueError(f"ligand_hydrogens must be one of {_LIGAND_HYDROGENS}")
+    from jtmol.database import ParameterDatabase
+    from jtmol.io.canonical_ordering import CanonicalOrdering
+    from jtmol.pose.packed_block_types import PackedBlockTypes
+
+    base_db = param_db or ParameterDatabase.get_default()
+    db = base_db
+    fragment_definitions: Tuple[Any, ...] = ()
+    cut_partners: frozenset = frozenset()
+    if prepare_ligands:
+        from jtmol.ligand import prepare_ligands as _prepare_ligands
+
+        structure = _with_input_hydrogens(biotite_structure, ligand_ph, db.chemical)
+        db, _, fragment_definitions, cut_partners = _prepare_ligands(
+            structure,
+            param_db=db,
+            ph=ligand_ph,
+            strict_atom_types=strict_atom_types,
+            params_files=ligand_params_files,
+            strict_ligands=strict_ligands,
+            return_fragment_definitions=True,
+            return_cut_partners=True,
+            chem_comp_types=chem_comp_types,
+            seed=ligand_seed,
+            input_hydrogen_names=ligand_hydrogens != "rebuild",
+        )
+    elif ligand_params_files:
+        from jtmol.ligand import inject_params_files
+
+        db = inject_params_files(db, ligand_params_files, strict_atom_types=strict_atom_types)
+
+    default_names = {r.name for r in ParameterDatabase.get_default().chemical.residues}
+    palette = {bt.name for bt in default_packed_block_types().active_block_types}
+    generated = frozenset(r.name for r in db.chemical.residues if r.name not in default_names)
+    # Metal ions and clusters stay out of the default palette; the ones this
+    # structure holds join it, as in a load without preparation.
+    template = (
+        biotite_structure[0]
+        if isinstance(biotite_structure, struc.AtomArrayStack)
+        else biotite_structure
+    )
+    present = set(np.unique(np.asarray(template.res_name, dtype=str)).tolist())
+    # Preparation evolves residue types in place of rebuilding them, so the
+    # derived tables of a generated type are recomputed from its raw fields.
+    from jtmol.chemical.restypes import _refined_from_raw
+
+    active = [
+        _refined_from_raw(r) if r.name in generated else r
+        for r in db.chemical.residues
+        if r.name in generated
+        or r.name in palette
+        or (r.metal_sites and r.io_equiv_class in present)
+    ]
+
+    class _Residues:
+        residues = tuple(active)
+
+    return PoseBuildContext(
+        canonical_ordering=CanonicalOrdering.from_chemdb(_Residues),
+        packed_block_types=PackedBlockTypes.from_restypes(db.chemical, active),
+        parameter_database=db,
+        fragment_definitions=tuple(fragment_definitions),
+        cut_covalent_partners=frozenset(cut_partners),
+        generated_names=generated,
+    )
+
+
+def _without_regenerated_hydrogens(biotite_structure: Any, context: PoseBuildContext):
+    """The structure without the hydrogens of residue types that regenerate
+    them, so that construction rebuilds them from the types' internal
+    coordinates."""
+    regenerated = sorted(
+        {
+            bt.io_equiv_class
+            for bt in context.packed_block_types.active_block_types
+            if bt.hydrogens_regenerated
+        }
+    )
+    template = (
+        biotite_structure[0]
+        if isinstance(biotite_structure, struc.AtomArrayStack)
+        else biotite_structure
+    )
+    drop = np.isin(template.res_name, regenerated) & np.isin(
+        np.char.upper(template.element.astype(str)), ("H", "D")
+    )
+    return biotite_structure[..., ~drop] if drop.any() else biotite_structure
+
+
+def _with_metal_classes(biotite_structure: Any, co: Any, pbt: Any) -> Tuple[Any, Any]:
+    """``(co, pbt)`` widened by the metal ions and clusters the structure holds.
+
+    They are outside the default palette, so a structure without metals is
+    packed no wider than before.
+    """
+    template = (
+        biotite_structure[0]
+        if isinstance(biotite_structure, struc.AtomArrayStack)
+        else biotite_structure
+    )
+    names = set(np.unique(np.asarray(template.res_name, dtype=str)).tolist())
+    metals = {
+        r.io_equiv_class
+        for r in pbt.chem_db.residues
+        if r.metal_sites and r.io_equiv_class in names
+    }
+    if not metals:
+        return co, pbt
+    from jtmol.io.canonical_ordering import full_canonical_ordering
+
+    return full_canonical_ordering(), pbt.with_residue_classes(metals)
+
+
+def pose_stack_from_atom_array(
     biotite_structure: Any,
     *,
     canonical_ordering: Optional[Any] = None,
     packed_block_types: Optional[Any] = None,
     missing_density_distance_threshold: float = 2.4,
     ligand_params_files: Optional[Sequence[Any]] = None,
+    no_optH: bool = False,
+    packer_seed: Optional[int] = None,
+    param_db: Optional[Any] = None,
+    prepare_ligands: bool = False,
+    ligand_ph: float = 7.4,
+    strict_atom_types: bool = False,
+    strict_ligands: bool = True,
+    chem_comp_types: Optional[dict] = None,
+    ligand_seed: Optional[int] = None,
+    ligand_hydrogens: str = "names",
+    return_context: bool = False,
+    context: Optional[PoseBuildContext] = None,
     **kwargs: Any,
 ):
     """Build a :class:`PoseStack` from a biotite ``AtomArray`` / ``AtomArrayStack``.
+
+    Counterpart of ``tmol.pose_stack_from_atom_array``. Upstream's ``device``
+    argument has no counterpart. Waters and residues the canonical ordering
+    does not know are dropped; a ligand enters through
+    ``ligand_params_files`` or, with ``prepare_ligands``, is parameterised
+    by :func:`jtmol.ligand.prepare_ligands`. Metal ions and clusters of the
+    database are read without a parameter file: the palette is widened by
+    the ones the structure holds and each is coordinated as
+    ``pose_stack_from_canonical_form`` describes.
 
     Parameters
     ----------
     biotite_structure:
         Input ``AtomArray`` (single model) or ``AtomArrayStack`` (NMR).
     canonical_ordering:
-        Optional :class:`CanonicalOrdering`. Defaults to the module's
-        :func:`canonical_ordering_for_biotite`.
+        Optional :class:`CanonicalOrdering`. Defaults to
+        :func:`~jtmol.io.canonical_ordering.default_canonical_ordering`.
     packed_block_types:
         Optional :class:`PackedBlockTypes`. Defaults to
-        :func:`packed_block_types_for_biotite`.
+        :func:`~jtmol.io.canonical_ordering.default_packed_block_types`.
     missing_density_distance_threshold:
         Å threshold above which an adjacent-residue connection is treated
         as broken. Set to 0 to disable. Default 2.4.
+    no_optH:
+        True keeps the input's hydrogens and builds each missing one from
+        its residue type's ideal internal coordinates. False, the default as
+        upstream's, then packs the hydrogens: hydroxyl and thiol hydrogens,
+        ASN, GLN and HIS flips and HIS tautomers are chosen by
+        :class:`~jtmol.pack.rotamer.OptHSampler` under the beta2016 score
+        function. Either way an amino acid with missing side-chain heavy
+        atoms gets its side chain rebuilt from Dunbrack rotamers. Packing
+        compiles the rotamer energies on first use, which takes minutes.
+    packer_seed:
+        Seed of the packer that places hydrogens and rebuilds side chains.
     **kwargs:
-        Forwarded to ``jtmol.io.pose_stack_construction.pose_stack_from_canonical_form``
-        when that module is available.
+        Forwarded to ``jtmol.io.pose_stack_construction.pose_stack_from_canonical_form``.
 
     Returns
     -------
     PoseStack
         A ``PoseStack`` built from the canonical form.
     """
-    _require_biotite()
+    from jtmol.io.pose_stack_construction import pose_stack_from_canonical_form
 
-    # Ligand path: route through build_context_from_biotite so the ligand
-    # restype enters the (extended) canonical ordering + packed block
-    # types, then pack via the name3-keyed fallback (the construction
-    # bridge does protein-specific terminus variant assignment that a
-    # non-polymer ligand block must skip).
+    if context is not None and (param_db is not None or prepare_ligands or ligand_params_files):
+        raise ValueError(
+            "Pass either context= or param_db=/prepare_ligands/ligand_params_files, "
+            "not both; the context already carries its parameter database."
+        )
+    if context is not None or prepare_ligands or param_db is not None or return_context:
+        if context is None:
+            context = build_context_from_atom_array(
+                biotite_structure,
+                param_db=param_db,
+                prepare_ligands=prepare_ligands,
+                ligand_ph=ligand_ph,
+                strict_atom_types=strict_atom_types,
+                strict_ligands=strict_ligands,
+                ligand_params_files=ligand_params_files,
+                chem_comp_types=chem_comp_types,
+                ligand_seed=ligand_seed,
+                ligand_hydrogens=ligand_hydrogens,
+            )
+        structure = _with_input_hydrogens(
+            biotite_structure, ligand_ph, context.parameter_database.chemical
+        )
+        # A fragment keeps the hydrogen coordinates it is given, so the ligand
+        # is cut before the hydrogens of regenerating types are dropped.
+        fragment_mapping = None
+        if context.fragment_definitions:
+            from jtmol.ligand._fragmentation import _expand_fragmented_ligands
+
+            structure, fragment_mapping = _expand_fragmented_ligands(
+                structure, context.fragment_definitions
+            )
+        if ligand_hydrogens != "input":
+            structure = _without_regenerated_hydrogens(structure, context)
+        co = context.canonical_ordering
+        cf = canonical_form_from_biotite(
+            structure,
+            co=co,
+            missing_density_distance_threshold=missing_density_distance_threshold,
+        )
+        pose, block_has_missing_atoms = pose_stack_from_canonical_form(
+            {**cf, "canonical_ordering": co},
+            context.packed_block_types,
+            packer_atoms=_PackerAtoms(context.parameter_database),
+            **kwargs,
+        )
+        if fragment_mapping is not None:
+            from jtmol.ligand._fragmentation import _apply_fragment_connections
+
+            pose = _apply_fragment_connections(pose, fragment_mapping)
+        if block_has_missing_atoms.any() or not no_optH:
+            mapping = pose.split_block_mapping
+            pose = _pack_at_load(
+                pose,
+                block_has_missing_atoms,
+                no_optH,
+                packer_seed,
+                context.parameter_database,
+            ).replace(split_block_mapping=mapping)
+        return (pose, context) if return_context else pose
+
+    # A ligand's residue type has to be in the canonical ordering and the
+    # packed block types before its atoms can be mapped.
     if ligand_params_files:
         ctx = build_context_from_biotite(
             biotite_structure,
@@ -652,144 +836,235 @@ def pose_stack_from_biotite(
             missing_density_distance_threshold=missing_density_distance_threshold,
             ligand_params_files=ligand_params_files,
         )
-        return _build_via_bridge_or_fallback(
-            ctx.canonical_form, ctx.packed_block_types, ctx.canonical_ordering, **kwargs
+        cf, pbt, co = ctx.canonical_form, ctx.packed_block_types, ctx.canonical_ordering
+    else:
+        co = canonical_ordering or default_canonical_ordering()
+        pbt = packed_block_types or default_packed_block_types()
+        if canonical_ordering is None and packed_block_types is None:
+            co, pbt = _with_metal_classes(biotite_structure, co, pbt)
+        cf = canonical_form_from_biotite(
+            biotite_structure,
+            co=co,
+            missing_density_distance_threshold=missing_density_distance_threshold,
         )
-
-    co = canonical_ordering or canonical_ordering_for_biotite()
-    pbt = packed_block_types or packed_block_types_for_biotite()
-
-    cf = canonical_form_from_biotite(
-        biotite_structure,
-        co=co,
-        missing_density_distance_threshold=missing_density_distance_threshold,
-    )
-    return _build_via_bridge_or_fallback(cf, pbt, co, **kwargs)
-
-
-def _build_via_bridge_or_fallback(cf, pbt, co, **kwargs):
-    """Route a canonical form through the pose_stack_construction bridge, which
-    builds missing leaf atoms (hydrogens, backbone O/OXT) from ideal icoors so
-    the pose scores correctly. Falls back to the direct PoseStackBuilder only
-    if the bridge is unavailable or errors.
-
-    The bridge resolves integer ``res_types`` via the ``canonical_ordering``
-    entry of the canonical-form dict, so we inject ``co`` (biotite forms carry
-    res_types, not res_names). Both the protein-only and ligand-complex paths
-    use this: the older code called the bridge with the wrong argument order
-    (swallowed by a bare except) and silently dropped to the fallback, which
-    leaves absent hydrogens at the origin and inflates ``fa_rep`` by orders of
-    magnitude on any heavy-atom-only input (crystal structures, ESMFold folds).
-    """
-    try:
-        from jtmol.io.pose_stack_construction import (  # type: ignore
-            pose_stack_from_canonical_form,
-        )
-    except Exception:
-        return _pose_stack_from_canonical_form_fallback(pbt, cf)
-
-    if isinstance(cf, dict) and "canonical_ordering" not in cf and co is not None:
-        cf = {**cf, "canonical_ordering": co}
-    return pose_stack_from_canonical_form(cf, pbt, **kwargs)
-
-
-def _pose_stack_from_canonical_form_fallback(
-    pbt: Any, cf: Dict[str, Any], *, co: Optional[Any] = None
-):
-    """Build a PoseStack from a canonical-form dict without the
-    ``pose_stack_construction`` bridge.
-
-    This is a best-effort shortcut: it looks up each residue's block-type
-    index by 3lc (``pbt.active_block_types[i].name``) and packs only the
-    real atoms, producing a ``PoseStack`` with sensible ``PDBInfo``.
-    Non-canonical residues are skipped.
-    """
-    from jtmol.pose.pose_stack_builder import PoseStackBuilder
-
-    res_types = np.asarray(cf["res_types"])  # [P, R]
-    coords = np.asarray(cf["coords"])  # [P, R, A, 3]
-    chain_labels = np.asarray(cf["chain_labels"])
-    res_labels = np.asarray(cf["res_labels"])
-
-    n_poses = int(res_types.shape[0])
-    n_res = int(res_types.shape[1])
-
-    # restype-index-in-co -> pbt block-type-index.
-    active = getattr(pbt, "active_block_types", ())
-    pbt_name_to_ind = {getattr(bt, "name", None): i for i, bt in enumerate(active)}
-    # restype_io_equiv_classes gives the restype ordering used to build res_types.
-    # We rely on the shared canonical ordering + pbt having the same labels,
-    # which is the contract promised by ``default_canonical_ordering`` +
-    # ``default_packed_block_types``.
-
-    # Build per-pose lists for PoseStackBuilder.
-    block_type_inds: List[np.ndarray] = []
-    coords_per_pose: List[np.ndarray] = []
-    chain_per_pose: List[List[Any]] = []
-    res_num_per_pose: List[List[int]] = []
-    res_name_per_pose: List[List[str]] = []
-
-    # Build a map from the co-index of a restype to the pbt index by label.
-    # We need co to go from "restype index used in cf" -> 3lc -> pbt index.
-    if co is None:
-        from jtmol.io.canonical_ordering import default_canonical_ordering
-
-        co = default_canonical_ordering()
-    co_restypes = getattr(co, "restype_io_equiv_classes", ())
-    co_ind_to_3lc = {i: name for i, name in enumerate(co_restypes)}
-
-    for p in range(n_poses):
-        bti = np.full(n_res, -1, dtype=np.int32)
-        per_res_coords: List[np.ndarray] = []
-        chain_p: List[Any] = []
-        res_num_p: List[int] = []
-        res_name_p: List[str] = []
-
-        for i in range(n_res):
-            res3 = co_ind_to_3lc.get(int(res_types[p, i]), None)
-            if res3 is None:
-                continue
-            pbt_ind = pbt_name_to_ind.get(res3, -1)
-            if pbt_ind < 0:
-                continue
-            bti[i] = pbt_ind
-            # Determine atom count for this block type.
-            n_atoms_bt = int(np.asarray(pbt.n_atoms)[pbt_ind])
-            atom_block = coords[p, i, :n_atoms_bt]
-            # Fill nan with 0 so packed coords are at least numeric;
-            # the missing-atom annotations live elsewhere.
-            atom_block = np.where(np.isnan(atom_block), 0.0, atom_block)
-            per_res_coords.append(atom_block.astype(np.float32))
-            chain_p.append(str(chain_labels[p, i]) if chain_labels.size else "")
-            res_num_p.append(int(res_labels[p, i]) if res_labels.size else (i + 1))
-            res_name_p.append(res3)
-
-        # Drop the padding (-1) slots.
-        real_mask = bti >= 0
-        block_type_inds.append(bti[real_mask])
-        if per_res_coords:
-            coords_per_pose.append(np.concatenate(per_res_coords, axis=0))
-        else:
-            coords_per_pose.append(np.zeros((0, 3), dtype=np.float32))
-        chain_per_pose.append(chain_p)
-        res_num_per_pose.append(res_num_p)
-        res_name_per_pose.append(res_name_p)
-
-    return PoseStackBuilder.from_block_types_and_coords(
+    # the construction resolves the integer res_types through the ordering
+    pose_stack, block_has_missing_atoms = pose_stack_from_canonical_form(
+        {**cf, "canonical_ordering": co},
         pbt,
-        block_type_inds,
-        coords_per_pose,
-        chain_per_pose,
-        res_num_per_pose,
-        res_name_per_pose,
+        packer_atoms=_PackerAtoms(),
+        **kwargs,
     )
+    if not block_has_missing_atoms.any() and no_optH:
+        return pose_stack
+    return _pack_at_load(pose_stack, block_has_missing_atoms, no_optH, packer_seed)
+
+
+class _PackerAtoms:
+    """Given a block type, the atoms rotamer packing places: the side chain
+    of an amino acid a Dunbrack or fixed-conformer sampler covers."""
+
+    def __init__(self, param_db: Any = None):
+        self.param_db = param_db
+
+    def __call__(self, bt: Any) -> np.ndarray:
+        from jtmol.pack.rotamer.kinforest import sidechain_atoms
+
+        placed = np.zeros(bt.n_atoms, dtype=bool)
+        for sampler in _load_samplers(self.param_db):
+            if sampler.defines_rotamers_for_rt(bt):
+                placed |= sidechain_atoms(bt, sampler.first_sc_atoms_for_rt(bt))
+        return placed
+
+
+_OPTH_CONSTANT_TERMS = ("disulfide", "omega", "rama", "ref", "na_torsion", "na_torsion_well")
+
+
+# Samplers and score functions by ``id`` of their parameter database. Each
+# entry holds the database too, which keeps its id from being reused.
+# The last few databases only; a session that alternates between more
+# prepared contexts than this rebuilds them.
+_PACKING: dict = {}
+_PACKING_KEPT = 4
+
+
+def _packing_for(param_db: Any) -> dict:
+    from jtmol.database import ParameterDatabase
+
+    param_db = param_db or ParameterDatabase.get_default()
+    entry = _PACKING.get(id(param_db))
+    if entry is None:
+        while len(_PACKING) >= _PACKING_KEPT:
+            _PACKING.pop(next(iter(_PACKING)))
+        entry = _PACKING[id(param_db)] = {"param_db": param_db}
+    return entry
+
+
+def _load_samplers(param_db: Any = None):
+    """The Dunbrack and fixed-conformer samplers shared by every load from
+    one parameter database."""
+    entry = _packing_for(param_db)
+    if "samplers" not in entry:
+        from jtmol.pack.rotamer import (
+            FixedAAChiSampler,
+            create_dunbrack_sampler_from_database,
+        )
+
+        entry["samplers"] = (
+            create_dunbrack_sampler_from_database(entry["param_db"]),
+            FixedAAChiSampler(),
+        )
+    return entry["samplers"]
+
+
+def _load_score_function(for_opth_only: bool, param_db: Any = None):
+    """beta2016; for hydrogen placement alone, without the terms that no
+    hydrogen placement, flip or tautomer changes."""
+    entry = _packing_for(param_db)
+    if ("sfxn", for_opth_only) not in entry:
+        from jtmol.score import beta2016_score_function
+        from jtmol.score.score_types import ScoreType
+
+        sfxn = beta2016_score_function(param_db=entry["param_db"])
+        if for_opth_only:
+            for name in _OPTH_CONSTANT_TERMS:
+                sfxn.set_weight(ScoreType[name], 0.0)
+        entry[("sfxn", for_opth_only)] = sfxn
+    return entry[("sfxn", for_opth_only)]
+
+
+def _pack_at_load(pose_stack, block_has_missing_atoms, no_optH, packer_seed, param_db: Any = None):
+    from jtmol.pack.build_missing_sidechains import build_missing_sidechains
+
+    packed = build_missing_sidechains(
+        pose_stack,
+        _load_score_function(not block_has_missing_atoms.any(), param_db),
+        _load_samplers(param_db)[0],
+        block_has_missing_atoms,
+        no_optH=no_optH,
+        seed=packer_seed,
+    )
+    if not bool(np.isfinite(np.asarray(packed.coords)).all()):
+        raise ValueError("the packer left atoms without coordinates")
+    return packed
+
+
+def atom_array_from_pose_stack(pose_stack: Any, merge_fragments: bool = True) -> Any:
+    """Convert a PoseStack to an AtomArray, or an AtomArrayStack for several poses.
+
+    Ligand fragments get their original residue identity back unless
+    ``merge_fragments`` is false.
+
+    Counterpart of ``tmol.atom_array_from_pose_stack``. Atoms keep each block
+    type's order and carry the labels, occupancies and B-factors of
+    ``pose_stack.pdb_info``. Bonds within a residue take their order from
+    biotite's component dictionary and are of unknown order where it has no
+    entry; inter-residue connections are single bonds, a metal's bond to its
+    donor among them, which is how a written file carries the coordination
+    back. A residue type's virtual atoms (a metal's site directions) are
+    left out. Poses of a stack must share residue types and connections.
+    """
+    import biotite.structure.info as info
+
+    pbt = pose_stack.packed_block_types
+    bti = np.asarray(pose_stack.block_type_ind)
+    irc = np.asarray(pose_stack.inter_residue_connections)
+    if not (np.all(bti == bti[:1]) and np.all(irc == irc[:1])):
+        raise ValueError(
+            "poses with different residue types or connections cannot share "
+            "one AtomArrayStack; convert them one at a time"
+        )
+    n_poses = bti.shape[0]
+    offsets = np.asarray(pose_stack.block_coord_offset)[0]
+    pdb_info = pose_stack.pdb_info
+    if pdb_info is None:
+        from jtmol.io.chain_deduction import chain_inds_for_pose_stack
+        from jtmol.pose.pdb_info import PDBInfo
+
+        chain_id = pose_stack.chain_id
+        if chain_id is None:
+            chain_id = chain_inds_for_pose_stack(pose_stack)
+        pdb_info = PDBInfo.default(bti, chain_id, int(pose_stack.coords.shape[1]))
+    element_for_type = {t.name: t.element for t in pbt.chem_db.atom_types}
+
+    atom_ind, fields, bonds = [], [], []
+    # per block, where each of its written atoms lands; a virtual atom (a
+    # metal's site direction) is not written
+    written = {}
+    for block in np.flatnonzero(bti[0] >= 0):
+        bt = pbt.active_block_types[int(bti[0, block])]
+        virtual = set(bt.properties.virtual)
+        written[block] = {}
+        for i, atom in enumerate(bt.atoms):
+            if atom.name in virtual:
+                continue
+            written[block][atom.name] = len(atom_ind)
+            atom_ind.append(offsets[block] + i)
+            fields.append(
+                (
+                    atom.name,
+                    element_for_type[atom.atom_type],
+                    bt.name3,
+                    str(pdb_info.chain_labels[0, block]),
+                    int(pdb_info.residue_labels[0, block]),
+                    str(pdb_info.residue_insertion_codes[0, block]),
+                    not bt.properties.polymer.is_polymer,
+                )
+            )
+        orders = info.bonds_in_residue(bt.name3)
+        for a, b, *_ in bt.bonds:
+            if a in virtual or b in virtual:
+                continue
+            order = orders.get((a, b), orders.get((b, a), struc.BondType.ANY))
+            bonds.append((written[block][a], written[block][b], int(order)))
+    for block in written:
+        bt = pbt.active_block_types[int(bti[0, block])]
+        for conn, (partner, partner_conn) in enumerate(irc[0, block, : len(bt.connections)]):
+            if partner < 0 or (partner, partner_conn) <= (block, conn):
+                continue
+            other = pbt.active_block_types[int(bti[0, partner])]
+            bonds.append(
+                (
+                    written[block][bt.connections[conn].atom],
+                    written[partner][other.connections[partner_conn].atom],
+                    int(struc.BondType.SINGLE),
+                )
+            )
+
+    atom_ind = np.asarray(atom_ind, dtype=np.int64)
+    coords = np.asarray(pose_stack.coords, dtype=np.float32)[:, atom_ind]
+    if n_poses == 1:
+        result = struc.AtomArray(len(atom_ind))
+        result.coord = coords[0]
+    else:
+        result = struc.AtomArrayStack(n_poses, len(atom_ind))
+        result.coord = coords
+    names = ("atom_name", "element", "res_name", "chain_id", "res_id", "ins_code", "hetero")
+    for name, values in zip(names, zip(*fields)):
+        result.set_annotation(name, np.asarray(values))
+    result.set_annotation("occupancy", pdb_info.atom_occupancy[0, atom_ind])
+    result.set_annotation("b_factor", pdb_info.atom_b_factor[0, atom_ind])
+    result.bonds = struc.BondList(len(atom_ind), np.asarray(bonds, dtype=np.int64).reshape(-1, 3))
+    mapping = pose_stack.split_block_mapping
+    if merge_fragments and mapping is not None and mapping.entries:
+        from jtmol.ligand._fragmentation import recombine_fragmented_ligands
+
+        result = recombine_fragmented_ligands(result, pose_stack)
+    return result
+
+
+def pose_stack_from_biotite(biotite_structure: Any, **kwargs: Any):
+    """:func:`pose_stack_from_atom_array` with ``no_optH=True`` as the
+    default: the input's hydrogens stay where they are.
+    """
+    kwargs.setdefault("no_optH", True)
+    return pose_stack_from_atom_array(biotite_structure, **kwargs)
 
 
 __all__ = [
+    "pose_stack_from_atom_array",
+    "atom_array_from_pose_stack",
     "pose_stack_from_biotite",
     "canonical_form_from_biotite",
-    "canonical_ordering_for_biotite",
-    "packed_block_types_for_biotite",
     "BiotitePoseBuildContext",
     "build_context_from_biotite",
 ]

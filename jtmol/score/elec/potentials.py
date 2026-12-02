@@ -26,9 +26,8 @@ Energies are multiplied by the count-pair connectivity weight
     path_length <  4  -> 0.0
 
 Virtual atoms (``e_i == 0`` or ``e_j == 0``) short-circuit to zero in
-the upstream code, but here we let ``jnp.where`` handle it — the
-multiplication by ``eiej`` naturally zeroes those pairs in every
-region, so we just avoid Python branches for ``jit`` / ``vmap``
+the upstream code. Here the multiplication by ``eiej`` zeroes those
+pairs in every region, with no Python branch, for ``jit`` / ``vmap``
 safety.
 """
 
@@ -154,15 +153,18 @@ def elec_pair(
     # at the right. The right-end derivative is d/ddist of the *full Coulombic
     # energy* at low_poly_end (upstream potentials.hh:172-185) -- the same form
     # Region 4 already uses below -- NOT the bare dielectric slope.
-    dmax_elec_ddist = -C1 * eiej * (eps_low_end + low_poly_end * deps_low_end) / (
-        low_poly_end * low_poly_end * eps_low_end * eps_low_end
+    dmax_elec_ddist = (
+        -C1
+        * eiej
+        * (eps_low_end + low_poly_end * deps_low_end)
+        / (low_poly_end * low_poly_end * eps_low_end * eps_low_end)
     )
     short_fade_E = interpolate(
         dist,
         low_poly_start,
         flat_E,
         # Pass 0.0 as a Python float so JAX promotes it to match the
-        # working precision (float32 in production, float64 under
+        # working precision (float32 by default, float64 under
         # ``jax_enable_x64`` for gradchecks); a hard ``jnp.float32`` cast
         # here would pin the intermediate to 32 bits and leak precision.
         0.0,
@@ -185,16 +187,17 @@ def elec_pair(
     eps_hi_start = eps(hi_poly_start, D, D0, S)
     deps_hi_start = deps_ddist(hi_poly_start, D, D0, S)
     dmin_elec = eiej * (C1 / (hi_poly_start * eps_hi_start) - C2)
-    dmin_elec_ddist = -C1 * eiej * (eps_hi_start + hi_poly_start * deps_hi_start) / (
-        hi_poly_start * hi_poly_start * eps_hi_start * eps_hi_start
+    dmin_elec_ddist = (
+        -C1
+        * eiej
+        * (eps_hi_start + hi_poly_start * deps_hi_start)
+        / (hi_poly_start * hi_poly_start * eps_hi_start * eps_hi_start)
     )
-    long_fade_E = interpolate_to_zero(
-        dist, hi_poly_start, dmin_elec, dmin_elec_ddist, hi_poly_end
-    )
+    long_fade_E = interpolate_to_zero(dist, hi_poly_start, dmin_elec, dmin_elec_ddist, hi_poly_end)
 
     # ----- Dispatch: choose the right region per element.
     #
-    # Order matters: we walk from the far field in, so the inner-most
+    # Order matters: the walk goes from the far field in, so the inner-most
     # region wins. Region 5 (dist >= max_dis) is the "else" branch of
     # the initial zero.
     E = jnp.zeros_like(dist * eiej)

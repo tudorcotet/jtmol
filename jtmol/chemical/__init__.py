@@ -17,11 +17,7 @@ from jtmol.chemical.ideal_coords import (
     build_coords_from_icoors,
     build_ideal_coords,
 )
-from jtmol.chemical.all_bonds import (
-    AllBonds,
-    all_bonds_for_pose_stack,
-    bonds_and_bond_ranges,
-)
+from jtmol.chemical.all_bonds import bonds_and_bond_ranges
 from jtmol.chemical.restypes import (
     AtomIndex,
     BondCount,
@@ -52,8 +48,6 @@ __all__ = [
     "build_ideal_coords",
     # all_bonds
     "bonds_and_bond_ranges",
-    "AllBonds",
-    "all_bonds_for_pose_stack",
     # restypes
     "AtomIndex",
     "BondCount",

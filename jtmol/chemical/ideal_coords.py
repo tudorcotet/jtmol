@@ -1,7 +1,7 @@
 """Ideal coordinate construction from ``Icoor`` records.
 
-Ported from ``tmol.chemical.ideal_coords``. The original implementation
-used ``numba.jit``; here we use pure numpy so we don't need numba as a
+Ported from ``tmol.chemical.ideal_coords``. The upstream implementation
+uses ``numba.jit``; this one is pure numpy, so numba is not a
 runtime dependency. Ideal-coordinate construction is a one-time
 pre-processing step (per residue type), so performance is not critical.
 
@@ -12,8 +12,8 @@ coordinate frame:
 
   * Atom 0 is placed at the origin.
   * Atom 1 is placed along the x-axis at distance ``d[1]`` from atom 0.
-  * Atom 2 is placed in the x-y plane, rotated by ``theta[2]`` about the
-    z-axis and translated ``d[2]`` along the rotated x-axis.
+  * Atom 2 is placed in the x-y plane at distance ``d[2]`` from its parent,
+    which is atom 1 or atom 0, at the angle ``theta[2]``.
   * Atom i >= 3 is placed at a homogeneous transform built from the frame
     defined by (great_grand_parent, grand_parent, parent), followed by a
     rotation ``rot_z(phi)``, a negative rotation ``rot_x(-theta)``, and a
@@ -119,12 +119,16 @@ def build_coords_from_icoors(
     if n_atoms <= 2:
         return coords
 
-    # Atom 2 in the x-y plane: put a frame at p1 (aligned with world axes),
-    # rotate by theta[2] about z so the frame's x points where p2 goes,
-    # then walk d[2] along that x.
+    # Atom 2 in the x-y plane, bonded to atom 1 or to atom 0. From atom 1
+    # the angle is taken against the 1->0 direction; from atom 0 (a sibling
+    # of atom 1 off the root) against the 0->1 direction, so the rotation is
+    # pi - theta and atom 2 stays in the +y half plane.
     ht_1 = eye4()
-    ht_1[:3, 3] = coords[1, :]
-    rot_2 = rot_z(icoors_geom[2, 1])
+    if icoors_ancestors[2, 0] == 1:
+        ht_1[:3, 3] = coords[1, :]
+        rot_2 = rot_z(icoors_geom[2, 1])
+    else:
+        rot_2 = rot_z(np.pi - icoors_geom[2, 1])
     trans_2 = eye4()
     trans_2[0, 3] = icoors_geom[2, 2]
     ht_2 = ht_1 @ rot_2 @ trans_2

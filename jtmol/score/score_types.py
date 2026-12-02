@@ -1,19 +1,18 @@
 """Enumeration of per-term score types.
 
 Direct port of :mod:`tmol.score.score_types`. In upstream tmol this uses a
-custom ``AutoNumber`` class based on ``enum.Enum``; we use the standard
-library's :class:`enum.IntEnum` so values are plain Python ints, which
-makes them trivially usable as dict keys, ``jax.jit``-static args, and as
-indices into a per-type weight vector if we ever want to materialize one.
+custom ``AutoNumber`` class based on ``enum.Enum``; this module uses the
+standard library's :class:`enum.IntEnum`, so values are plain Python ints,
+usable as dict keys, ``jax.jit``-static args, and indices into a per-type
+weight vector.
 
-The list below matches upstream tmol exactly (same members, same order).
-The ``n_score_types`` sentinel is kept to preserve upstream's convention
+The list below holds upstream tmol's members and jtmol's own channels,
+which are marked where they are declared. The ``n_score_types`` sentinel follows upstream's convention
 of using ``ScoreType.n_score_types.value`` to size per-type arrays.
 
-Note on :class:`IntEnum` vs ``AutoNumber``: both produce 0-indexed values
-in declaration order, so ``ScoreType.fa_ljatr.value == 0`` here just as in
-upstream tmol. Users should always address score types by *name*, not by
-value, but the equivalence lets older code and data files round-trip.
+Values are 0-indexed in declaration order. Address score types by name,
+not by value: the values of the members that follow jtmol's own channels
+differ from upstream's.
 """
 
 from __future__ import annotations
@@ -82,8 +81,15 @@ class ScoreType(IntEnum):
     gen_bond_length = 23
     gen_bond_angle = 24
 
-    # Sentinel — keep last. Upstream sizes arrays by this value.
-    n_score_types = 25
+    # Nucleic acid torsions and metal coordination. Upstream numbers these
+    # directly after gen_torsions; here they follow jtmol's own channels so
+    # that stored integer values stay valid.
+    na_torsion = 25
+    na_torsion_well = 26
+    metal_coordination = 27
+
+    # Sentinel - keep last. Upstream sizes arrays by this value.
+    n_score_types = 28
 
 
 __all__ = ["ScoreType"]

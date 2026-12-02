@@ -2,11 +2,11 @@
 
 Upstream references:
 
-* ``tmol/score/lk_ball/potentials/lk_ball.hh`` — ``lk_fraction``,
+* ``tmol/score/lk_ball/potentials/lk_ball.hh`` - ``lk_fraction``,
   ``lk_bridge_fraction``, and the main ``lk_ball_score::V`` driver.
-* ``tmol/score/lk_ball/potentials/water.hh`` — water placement from
+* ``tmol/score/lk_ball/potentials/water.hh`` - water placement from
   donor/acceptor geometry.
-* ``tmol/score/ljlk/potentials/lk_isotropic.hh`` — ``f_desolv`` (the
+* ``tmol/score/ljlk/potentials/lk_isotropic.hh`` - ``f_desolv`` (the
   isotropic LK gaussian in distance), reused verbatim as the LK-ball
   magnitude.
 
@@ -14,7 +14,7 @@ The upstream code distinguishes donor-water placement (``build_don_water``:
 a water along the D-H axis at a fixed distance) from acceptor-water
 placement (``build_water_for_acc``: a coordinate built with a fixed
 bond-angle and one of several canonical torsions relative to the
-acceptor's hybridization — sp2 / sp3 / ring). Both are implemented
+acceptor's hybridization - sp2 / sp3 / ring). Both are implemented
 here via :func:`place_waters_for_polar_atom`, dispatching on
 ``(is_donor, is_acceptor, hybridization)``. The main
 :func:`lk_ball_pair` routine is independent of how the waters got
@@ -32,7 +32,9 @@ from typing import NamedTuple
 
 import jax
 import jax.numpy as jnp
+import numpy as np
 
+from jtmol.score.common.take import settled
 from jtmol.types import Array
 
 # --------------------------------------------------------------------------- #
@@ -81,9 +83,8 @@ def safe_normalize(v: Array, axis: int = -1, eps: float = 1e-8) -> Array:
 #
 # These are the upstream-hard-coded lk-ball tolerances; upstream marks them
 # "could be exposed as global parameters" but they are fixed in every
-# production database so we fold them into a frozen dict.  Callers can
-# override on a per-call basis via the ``params`` argument to
-# :func:`lk_ball_pair`.
+# database, so they live in one immutable tuple. Callers can override them
+# per call via the ``defaults`` argument to :func:`lk_ball_pair`.
 
 
 class LKBallDefaults(NamedTuple):
@@ -104,12 +105,11 @@ class LKBallDefaults(NamedTuple):
 
     # Upper heavy-atom distance cutoff, Å (upstream:
     # ``LJLKGlobalParams.max_dis`` / ``LKBallGlobalParams.distance_threshold``).
-    # ponytail: upstream commit 1d7e18c now threads this from
-    # ``max_dis`` end-to-end. jtmol keeps the literal; thread from
-    # LKBallGlobalParams if jtmol ever needs a non-default cutoff.
+    # Upstream reads this from ``max_dis`` of the database; here it is a
+    # literal equal to the database default.
     distance_threshold: float = 6.0
 
-    # LJ sigma fallbacks (used when we need a default sigma for f_desolv's
+    # LJ sigma fallbacks (the default sigma for f_desolv's
     # anchor; see :func:`lk_isotropic_pair_simplified`).
     lj_hbond_dis: float = 3.0
     lj_hbond_OH_donor_dis: float = 2.6
@@ -125,12 +125,8 @@ LK_BALL_DEFAULTS = LKBallDefaults()
 #
 # Upstream ``tmol/score/ljlk/potentials/lk_isotropic.hh::f_desolv`` is the
 # "gaussian desolvation" primitive that sits at the heart of *every* LK
-# score. We reimplement it here so this module has no hard dependency on
-# the sibling :mod:`jtmol.score.ljlk.potentials` being ported (parallel
-# porting; see the repository README / Rule #1).
-#
-# If :mod:`jtmol.score.ljlk.potentials` ever provides a canonical
-# ``f_desolv``, importing from there is safe -- the formulae are the same.
+# score. It is implemented here so that this module does not import
+# :mod:`jtmol.score.ljlk.potentials`.
 
 
 _PI_POW_1P5 = 5.56832799683  # upstream hard-coded constant == pi ** 1.5
@@ -145,7 +141,7 @@ def f_desolv(
 ) -> Array:
     """Lazaridis-Karplus gaussian desolvation energy.
 
-    The i/j asymmetry is intentional — the upstream ``lk_isotropic_score``
+    The i/j asymmetry is intentional - the upstream ``lk_isotropic_score``
     is the sum ``f_desolv(i, j) + f_desolv(j, i)``; the lk-ball term only
     uses the i-against-j direction because the water set ``WI`` belongs to
     ``I``. See the header of ``lk_isotropic.hh`` in the upstream tree.
@@ -203,9 +199,13 @@ def _f_desolv_and_dV(
     V = prefactor / (safe_dist * safe_dist) * exp_val
     # d/dd [ exp(-(d-r)^2/λ^2) / d^2 ]
     #   = exp(...) * [ -2/d^3 + 1/d^2 * (-(2d-2r)/λ^2) ]
-    dV_ddist = prefactor * exp_val * (
-        -2.0 / (safe_dist ** 3)
-        + (1.0 / (safe_dist * safe_dist)) * (-2.0 * diff / (lambda_safe * lambda_safe))
+    dV_ddist = (
+        prefactor
+        * exp_val
+        * (
+            -2.0 / (safe_dist**3)
+            + (1.0 / (safe_dist * safe_dist)) * (-2.0 * diff / (lambda_safe * lambda_safe))
+        )
     )
     ok = safe_lambda & safe_d
     V = jnp.where(ok, V, jnp.zeros_like(V))
@@ -229,14 +229,11 @@ def _hermite_interpolate(
     d_p1 = dp1 * dx
     return p0 + t * (
         d_p0
-        + t * (-2.0 * d_p0 - d_p1 - 3.0 * p0 + 3.0 * p1
-               + t * (d_p0 + d_p1 + 2.0 * p0 - 2.0 * p1))
+        + t * (-2.0 * d_p0 - d_p1 - 3.0 * p0 + 3.0 * p1 + t * (d_p0 + d_p1 + 2.0 * p0 - 2.0 * p1))
     )
 
 
-def _hermite_interpolate_to_zero(
-    x: Array, x0: Array, p0: Array, dp0: Array, x1: Array
-) -> Array:
+def _hermite_interpolate_to_zero(x: Array, x0: Array, p0: Array, dp0: Array, x1: Array) -> Array:
     """Cubic-Hermite interpolation with ``(p1, dp1) == (0, 0)`` at ``x1``.
 
     Upstream: ``interpolate_to_zero``.
@@ -256,6 +253,7 @@ def lk_isotropic_pair_simplified(
     lk_lambda_i: Array,
     lk_volume_j: Array,
     bonded_path_length: Array | None = None,
+    is_cc_pair: Array | None = None,
 ) -> Array:
     """Isotropic LK (i-against-j direction) with upstream's piecewise ramp.
 
@@ -280,8 +278,13 @@ def lk_isotropic_pair_simplified(
         :func:`lj_sigma`).
     bonded_path_length
         Optional; if provided, a count-pair weight is applied as in
-        upstream (>4: 1.0, ==4: 0.2, <4: 0.0). If ``None`` we treat the
-        pair as "far enough along the graph" and return unweighted.
+        upstream (>4: 1.0, ==4: 0.2, <4: 0.0). If ``None`` the pair is
+        treated as "far enough along the graph" and returned unweighted.
+    is_cc_pair
+        Optional carbon-carbon pair flag (as in tmol 1.0.0): when both atoms are LK-carbon types (CH1/CH2/CH3/Caro),
+        ``d_min`` is raised to ``max(d_min, 4.2)``, flattening close-range
+        desolvation for C-C pairs. ``None`` (or all-False) keeps the
+        standard ``d_min``.
 
     Returns
     -------
@@ -292,12 +295,24 @@ def lk_isotropic_pair_simplified(
     sigma = jnp.asarray(lj_sigma_ij)
 
     d_min = sigma * 0.89
+    # C-C desolvation flatten (upstream tmol #393): for carbon-carbon
+    # pairs Rosetta raises d_min to 4.2 A, extending the close-range
+    # plateau so aliphatic/aromatic carbons barely desolvate each other.
+    if is_cc_pair is None:
+        is_cc_pair = jnp.zeros((), dtype=jnp.bool_)
+    cc = jnp.asarray(is_cc_pair, dtype=jnp.bool_)
+    d_min = settled(jnp.where(cc, jnp.maximum(d_min, 4.2), d_min))
 
-    # Upstream: ``cpoly_close_dmin = sqrt(max(d_min^2 - 1.45, 0.01))``.
-    cpoly_close_dmin = jnp.sqrt(jnp.maximum(d_min * d_min - 1.45, 0.01))
-    cpoly_close_dmax = jnp.sqrt(jnp.maximum(d_min * d_min + 1.05, 1e-8))
-    cpoly_far_dmin = jnp.asarray(4.5)
-    cpoly_far_dmax = jnp.asarray(6.0)
+    # Close-spline knots lie on etable bins spaced 1/20 A^2 apart
+    # (upstream tmol #393, ``lk_isotropic.hh``):
+    #   n = floor(20 * d_min^2)
+    #   cpoly_close_dmin = sqrt(max(0, n - 29) / 20)
+    #   cpoly_close_dmax = sqrt(min(n + 21, 405) / 20)
+    n_bin = jnp.floor(20.0 * d_min * d_min)
+    cpoly_close_dmin = jnp.sqrt(jnp.maximum(n_bin - 29.0, 0.0) / 20.0)
+    cpoly_close_dmax = jnp.sqrt(jnp.minimum(n_bin + 21.0, 405.0) / 20.0)
+    cpoly_far_dmin = jnp.asarray(4.5, dtype=dist.dtype)
+    cpoly_far_dmax = jnp.asarray(6.0, dtype=dist.dtype)
 
     f_at_dmin = f_desolv(d_min, lj_radius_i, lk_dgfree_i, lk_lambda_i, lk_volume_j)
     f_close_max, df_close_max = _f_desolv_and_dV(
@@ -359,7 +374,7 @@ def lk_isotropic_pair_simplified(
 #
 # * **Acceptor** (``build_water_for_acc`` in ``water.hh``):
 #     waters placed with ``build_coordinate<Real>::V`` in
-#     ``common/gen_coord.hh`` — an "internal-coordinate" frame construction
+#     ``common/gen_coord.hh`` - an "internal-coordinate" frame construction
 #     given ``(A, B, B0, dist, angle, torsion)``:
 #         M[:,0] = normalize(A - B)
 #         M[:,2] = normalize((A-B) × (C-B))            ; C = B0
@@ -387,11 +402,9 @@ def lk_isotropic_pair_simplified(
 _LKB_WATER_ANGLE_SP2 = jnp.pi * 134.5 / 180.0
 _LKB_WATER_ANGLE_SP3 = jnp.pi * 109.3 / 180.0
 _LKB_WATER_ANGLE_RING = jnp.pi  # 180°
-_LKB_WATER_TORS_SP2 = jnp.asarray([0.0, jnp.pi], dtype=jnp.float32)
-_LKB_WATER_TORS_SP3 = jnp.asarray(
-    [2.0 * jnp.pi / 3.0, 4.0 * jnp.pi / 3.0], dtype=jnp.float32
-)
-_LKB_WATER_TORS_RING = jnp.asarray([0.0], dtype=jnp.float32)
+_LKB_WATER_TORS_SP2 = np.asarray([0.0, jnp.pi], dtype=np.float32)
+_LKB_WATER_TORS_SP3 = np.asarray([2.0 * jnp.pi / 3.0, 4.0 * jnp.pi / 3.0], dtype=np.float32)
+_LKB_WATER_TORS_RING = np.asarray([0.0], dtype=np.float32)
 
 # Hybridization codes match :mod:`jtmol.score.hbond.params`.
 HYBRIDIZATION_NONE = 0
@@ -439,7 +452,7 @@ def build_coordinate(
     ``C`` collinear), the double-where trick ensures both the forward
     value and the backward gradient are finite. Degenerate frames fall
     back to an arbitrary orthonormal basis so the output is still
-    well-defined — callers that feed padded inputs should gate the
+    well-defined - callers that feed padded inputs should gate the
     result downstream.
     """
     A = jnp.asarray(A)
@@ -458,10 +471,10 @@ def build_coordinate(
     degenerate = cross_sq < eps
 
     # Pick an alternate ``C - B`` that is guaranteed non-parallel to m0.
-    # Upstream uses +x if m0[0] != 1 else +y; we use the more-orthogonal
+    # Upstream uses +x if m0[0] != 1 else +y; this takes the more-orthogonal
     # option between +x and +y.
-    alt1 = jnp.asarray([1.0, 0.0, 0.0])
-    alt2 = jnp.asarray([0.0, 1.0, 0.0])
+    alt1 = jnp.asarray([1.0, 0.0, 0.0], dtype=m0.dtype)
+    alt2 = jnp.asarray([0.0, 1.0, 0.0], dtype=m0.dtype)
     alt = jnp.where(jnp.abs(m0[..., 0:1]) < 0.9, alt1, alt2)
     cross_alt = jnp.cross(m0, alt)
     cross_safe = jnp.where(degenerate[..., None], cross_alt, cross)
@@ -481,7 +494,7 @@ def build_coordinate(
         axis=-1,
     )
     # M @ local : [..., 3, 3] @ [..., 3] = [..., 3]
-    # Instead of assembling M explicitly we contract column-wise.
+    # M is not assembled; the contraction is column-wise.
     return A + (m0 * local[..., 0:1] + m1 * local[..., 1:2] + m2 * local[..., 2:3])
 
 
@@ -500,7 +513,7 @@ def place_donor_waters(
     H_xyz
         ``[max_H, 3]`` polar-H coordinates attached to ``D``.
     donH_mask
-        ``[max_H]`` boolean mask — ``True`` for a real attached H.
+        ``[max_H]`` boolean mask - ``True`` for a real attached H.
     water_dist
         Water distance (Å).
 
@@ -514,9 +527,9 @@ def place_donor_waters(
     H = jnp.asarray(H_xyz)
     mask = jnp.asarray(donH_mask)
 
-    # Vectorise ``build_don_water`` over the ``max_H`` axis. We need a
-    # finite dummy for masked-off slots so the gradient is well-behaved.
-    H_safe = jnp.where(mask[:, None], H, D[None, :] + jnp.array([1.0, 0.0, 0.0]))
+    # Vectorise ``build_don_water`` over the ``max_H`` axis. Masked-off slots
+    # get a finite dummy so the gradient is well-behaved.
+    H_safe = jnp.where(mask[:, None], H, D[None, :] + jnp.array([1.0, 0.0, 0.0], dtype=D.dtype))
     w = D[None, :] + water_dist * safe_normalize(H_safe - D[None, :], axis=-1)
     nan = jnp.full_like(w, jnp.nan)
     return jnp.where(mask[:, None], w, nan)
@@ -541,8 +554,8 @@ def place_acceptor_waters(
     Parameters
     ----------
     A_xyz, B_xyz, B0_xyz
-        ``[3]`` coordinates. For ring acceptors we use the midpoint of
-        (B, B0) as the grandparent (upstream does
+        ``[3]`` coordinates. For ring acceptors the grandparent is the
+        midpoint of (B, B0) (upstream does
         ``Bxyz = (Bxyz + B0xyz) / 2`` before calling ``build_coordinate``).
     hybridization
         Scalar integer ``{none=0, sp2=1, sp3=2, ring=3}``.
@@ -567,20 +580,21 @@ def place_acceptor_waters(
     # XLA fuse the dispatches across all polar atoms in the pose.
     def _place_fixed(angle: Array, tors: Array) -> Array:
         """Place len(tors) waters, then pad with NaN to ``n_waters``."""
+
         def one(t):
             return build_coordinate(A, B_eff, B0, water_dist, angle, t)
 
         # vmap over torsions: [k, 3]
         ws = jax.vmap(one)(tors)
         k = tors.shape[0]
-        pad = jnp.full((n_waters - k, 3), jnp.nan) if n_waters > k else None
+        pad = jnp.full((n_waters - k, 3), jnp.nan, dtype=ws.dtype) if n_waters > k else None
         return ws if pad is None else jnp.concatenate([ws, pad], axis=0)
 
     sp2_waters = _place_fixed(_LKB_WATER_ANGLE_SP2, _LKB_WATER_TORS_SP2)
     sp3_waters = _place_fixed(_LKB_WATER_ANGLE_SP3, _LKB_WATER_TORS_SP3)
     ring_waters = _place_fixed(_LKB_WATER_ANGLE_RING, _LKB_WATER_TORS_RING)
 
-    # Dispatch. We use a 3-way nested ``where``; the result is `[n_waters, 3]`.
+    # Dispatch through a 3-way nested ``where``; the result is `[n_waters, 3]`.
     is_sp2 = hyb == HYBRIDIZATION_SP2
     is_sp3 = hyb == HYBRIDIZATION_SP3
     is_ring = hyb == HYBRIDIZATION_RING
@@ -664,7 +678,7 @@ def place_waters_for_polar_atom(
     if max_H >= n_waters:
         don_waters = don_waters_raw[:n_waters]
     else:
-        pad = jnp.full((n_waters - max_H, 3), jnp.nan)
+        pad = jnp.full((n_waters - max_H, 3), jnp.nan, dtype=don_waters_raw.dtype)
         don_waters = jnp.concatenate([don_waters_raw, pad], axis=0)
 
     # ---- acceptor waters (at offset ``n_attached_H``) ----
@@ -719,7 +733,7 @@ def lk_fraction(
     Upstream uses the log-sum-exp-style weighted-squared-distance
     ``wted_d2_delta = -log(sum_w exp(-(|J - W_i|^2 - d2_low)))`` and
     then a squared-squared ramp to ``[0, 1]``. Water slots marked NaN
-    are skipped; we emulate that via ``waters_i_mask``.
+    are skipped; ``waters_i_mask`` does the same here.
 
     Parameters
     ----------
@@ -734,7 +748,7 @@ def lk_fraction(
         The "ramp is fully active over this squared-Å range" constant
         from ``lkball_globals``.
     waters_i_mask
-        Optional ``[MW]`` bool mask — ``False`` entries (padded / NaN
+        Optional ``[MW]`` bool mask - ``False`` entries (padded / NaN
         water slots) are excluded from the log-sum-exp. Upstream does
         this via ``!std::isnan(d2_delta)``.
     """
@@ -785,9 +799,9 @@ def lk_bridge_fraction(
 
     Two factors:
 
-    * ``overlapfrac`` — quadratic-ramp on the minimum water-water
+    * ``overlapfrac`` - quadratic-ramp on the minimum water-water
       squared distance (log-sum-exp over all water pairs, then ramp).
-    * ``anglefrac``   — quadratic-ramp on how close ``|I - J|^2`` is to
+    * ``anglefrac``   - quadratic-ramp on how close ``|I - J|^2`` is to
       the ideal bridging length ``8/3 * water_dist^2``.
 
     ``waters_i_mask`` / ``waters_j_mask`` follow the same NaN-skipping
@@ -818,14 +832,23 @@ def lk_bridge_fraction(
         pair_mask = mi[:, None] * mj[None, :]  # [MW_i, MW_j]
         wted = -jax.nn.logsumexp(-d2.reshape(-1), b=pair_mask.reshape(-1))
 
+    # As in tmol 1.0.0, the overlap fraction is clamped to 1 when waters
+    # strongly overlap (``wted <= 0``) rather than extrapolating the
+    # square-square ramp past its peak. The clamped branch is flat, so the
+    # lk_bridge / lk_bridge_uncpl gradient there is 0, matching a central
+    # finite difference of the forward.
     overlapfrac = jnp.where(
         wted > overlap_width_A2,
         jnp.zeros_like(wted),
-        jnp.square(1.0 - jnp.square(wted / overlap_width_A2)),
+        jnp.where(
+            wted > 0.0,
+            jnp.square(1.0 - jnp.square(wted / overlap_width_A2)),
+            jnp.ones_like(wted),
+        ),
     )
 
     # ---- angle (base-length) fraction ------------------------------------
-    target_len2 = (8.0 / 3.0) * (lkb_water_dist ** 2)
+    target_len2 = (8.0 / 3.0) * (lkb_water_dist**2)
     base_delta = jnp.sum((coord_i - coord_j) ** 2) - target_len2
 
     anglefrac = jnp.where(
@@ -857,38 +880,26 @@ def lj_sigma(
     lj_hbond_OH_donor_dis: float = LK_BALL_DEFAULTS.lj_hbond_OH_donor_dis,
     lj_hbond_hdis: float = LK_BALL_DEFAULTS.lj_hbond_hdis,
 ) -> Array:
-    """Effective LJ sigma for a pair (upstream: ``lj_sigma`` in common.hh)."""
-    ij_donor_acc = jnp.logical_and(
-        jnp.logical_and(is_donor_i, jnp.logical_not(is_hydroxyl_i)), is_acceptor_j
-    )
-    ji_donor_acc = jnp.logical_and(
-        jnp.logical_and(is_donor_j, jnp.logical_not(is_hydroxyl_j)), is_acceptor_i
-    )
-    donor_acc = jnp.logical_or(ij_donor_acc, ji_donor_acc)
+    """Effective LJ sigma for a pair (upstream: ``lj_sigma`` in common.hh).
 
-    ij_oh = jnp.logical_and(
-        jnp.logical_and(is_donor_i, is_hydroxyl_i), is_acceptor_j
-    )
-    ji_oh = jnp.logical_and(
-        jnp.logical_and(is_donor_j, is_hydroxyl_j), is_acceptor_i
-    )
-    oh_acc = jnp.logical_or(ij_oh, ji_oh)
+    A donor/acceptor pair takes the hydroxyl distance if either atom is a
+    hydroxyl donor, whichever of the two is the acceptor, else the standard
+    hydrogen-bond distance. A polar-hydrogen/acceptor pair takes the
+    hydrogen distance. Any other pair takes the sum of the radii.
+    """
+    don_i, don_j = jnp.asarray(is_donor_i) > 0.5, jnp.asarray(is_donor_j) > 0.5
+    acc_i, acc_j = jnp.asarray(is_acceptor_i) > 0.5, jnp.asarray(is_acceptor_j) > 0.5
+    hxl_i, hxl_j = jnp.asarray(is_hydroxyl_i) > 0.5, jnp.asarray(is_hydroxyl_j) > 0.5
+    polh_i, polh_j = jnp.asarray(is_polarh_i) > 0.5, jnp.asarray(is_polarh_j) > 0.5
 
-    polh_acc = jnp.logical_or(
-        jnp.logical_and(is_polarh_i, is_acceptor_j),
-        jnp.logical_and(is_polarh_j, is_acceptor_i),
-    )
-
-    plain = lj_radius_i + lj_radius_j
+    donor_acc = (don_i & acc_j) | (don_j & acc_i)
+    hydroxyl_donor = (don_i & hxl_i) | (don_j & hxl_j)
+    polh_acc = (polh_i & acc_j) | (polh_j & acc_i)
 
     return jnp.where(
         donor_acc,
-        lj_hbond_dis,
-        jnp.where(
-            oh_acc,
-            lj_hbond_OH_donor_dis,
-            jnp.where(polh_acc, lj_hbond_hdis, plain),
-        ),
+        jnp.where(hydroxyl_donor, lj_hbond_OH_donor_dis, lj_hbond_dis),
+        jnp.where(polh_acc, lj_hbond_hdis, lj_radius_i + lj_radius_j),
     )
 
 
@@ -930,7 +941,7 @@ def lk_ball_pair(
         ``[3]`` polar atom ``I`` position.
     waters_i
         ``[MW, 3]`` water positions for ``I``. If the first water is
-        NaN, upstream returns zero — we replicate that gate.
+        NaN, upstream returns zero, and so does this function.
     coord_j
         ``[3]`` occluder ``J`` position.
     waters_j
@@ -943,6 +954,8 @@ def lk_ball_pair(
         * ``i_lj_radius, j_lj_radius``
         * ``i_lk_dgfree``, ``i_lk_lambda``, ``j_lk_volume``
         * ``i_is_donor / j_is_donor`` etc. (bool / 0-1)
+        * ``i_is_carbon_lk / j_is_carbon_lk`` (bool / 0-1, upstream #393
+          C-C desolvation flatten; missing = not a carbon pair)
         * Any key from :class:`LKBallDefaults` overrides the default.
     defaults
         Fallback constants for keys missing from ``params``.
@@ -960,19 +973,18 @@ def lk_ball_pair(
     waters_i = jnp.asarray(waters_i)
     waters_j = jnp.asarray(waters_j)
 
-    # Upstream gate: if WI[0] is NaN the polar atom has no waters → no score.
-    has_waters = jnp.logical_not(jnp.isnan(waters_i[0, 0]))
-
-    # Per-slot water-validity mask (upstream: ``!std::isnan(d2_delta)``).
-    # A slot is "valid" iff any component is finite (in practice we pad
-    # with NaN in the placement helpers, so the x-component is enough).
+    # A water slot is filled iff its x-component is not NaN. Filled slots
+    # need not be contiguous.
     waters_i_mask = jnp.logical_not(jnp.isnan(waters_i[:, 0]))
     waters_j_mask = jnp.logical_not(jnp.isnan(waters_j[:, 0]))
+
+    # A polar atom with no waters scores nothing.
+    has_waters = jnp.any(waters_i_mask)
 
     # Sanitize NaN-sentinel waters before they flow into the
     # fraction/bridge computations. ``NaN * 0 == NaN`` in IEEE, so the
     # final ``* gate`` multiplication is NOT sufficient on its own to
-    # scrub NaNs out of the backward pass — we must replace NaNs with a
+    # scrub NaNs out of the backward pass - NaNs are replaced with a
     # finite dummy *before* the distance computations. The result is
     # gated back to zero below via ``has_waters``.
     safe_waters_i = jnp.where(jnp.isnan(waters_i), 0.0, waters_i)
@@ -1004,6 +1016,12 @@ def lk_ball_pair(
     # --- Distance cutoff --------------------------------------------------
     within_cutoff = dist < defaults.distance_threshold
 
+    # Carbon-carbon pair flag (as in tmol 1.0.0): both atoms are LK-carbon types (CH1/CH2/CH3/Caro). Symmetric in i/j.
+    is_cc_pair = jnp.logical_and(
+        jnp.asarray(params.get("i_is_carbon_lk", 0.0)) > 0.5,
+        jnp.asarray(params.get("j_is_carbon_lk", 0.0)) > 0.5,
+    )
+
     # --- LK isotropic (upstream uses the pair-direction only) -------------
     lk_iso = lk_isotropic_pair_simplified(
         dist=dist,
@@ -1013,6 +1031,7 @@ def lk_ball_pair(
         lk_lambda_i=params["i_lk_lambda"],
         lk_volume_j=params["j_lk_volume"],
         bonded_path_length=bonded_path_length,
+        is_cc_pair=is_cc_pair,
     )
 
     # --- Water desolvation fraction ---------------------------------------
@@ -1053,7 +1072,7 @@ def lk_ball_pair(
     # BPL count-pair weight baked in via ``lk_isotropic_pair_simplified``
     # (and therefore ``lk_ball`` and ``lk_bridge`` inherit it through
     # their ``lk_iso`` factor). ``lk_bridge_uncpl = frac_bridge / 2`` has
-    # no ``lk_iso`` factor — upstream only gates it at the hard <=3 cut.
+    # no ``lk_iso`` factor - upstream only gates it at the hard <=3 cut.
     if bonded_path_length is None:
         cp_hard_gate = jnp.asarray(1.0, dtype=lk_iso.dtype)
     else:

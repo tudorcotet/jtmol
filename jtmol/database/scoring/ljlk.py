@@ -11,7 +11,7 @@ from __future__ import annotations
 from typing import Tuple
 
 import attr
-import yaml
+from jtmol.database.chemical import load_yaml
 
 from ._structure import Angle, structure
 
@@ -20,6 +20,7 @@ from ._structure import Angle, structure
 class LJLKGlobalParameters:
     max_dis: float
     lj_dlin_sigma_factor: float
+    lj_dlin_sigma_factor_soft: float
     lj_hbond_OH_donor_dis: float
     lj_hbond_dis: float
     lj_hbond_hdis: float
@@ -43,7 +44,7 @@ class LJLKAtomTypeParameters:
     lk_volume: float
 
 
-# Alias that matches the name used in the task spec.
+# Alias under the shorter name.
 AtomLJLKParam = LJLKAtomTypeParameters
 
 
@@ -54,8 +55,7 @@ class LJLKDatabase:
 
     @classmethod
     def from_file(cls, path: str) -> "LJLKDatabase":
-        with open(path, "r") as infile:
-            raw = yaml.safe_load(infile)
+        raw = load_yaml(path)
         return structure(raw, cls)
 
 

@@ -1,46 +1,30 @@
-"""Ligand pipeline scaffold for jtmol.
+"""Ligands and modified residues for jtmol.
 
-This is the **JAX-compatible, RDKit-free** scaffold of upstream tmol's
-``tmol.ligand`` package (PR #361 ``Kdidi/ligand-clean``, hash 230fe74).
-Upstream lives at ~6000 LOC across 13 files and leans on RDKit for
-SMILES/MOL2/CIF perception, SMARTS atom typing, dimorphite pKa, and
-RDKit-driven ICOOR construction. None of that has a JAX-friendly
-substitute, so this port covers only the path that **does not** need
-RDKit at runtime: pre-baked YAML params files (the ``*.xtal-lig.mmff94.tmol``
-fixtures upstream ships).
+A port of tmol 1.0.0's ``tmol.ligand`` package. The modules whose names
+start with an underscore are upstream's, under upstream's names, adapted to
+jtmol's database classes; ``docs/LIGANDS.md`` says which paths have been
+checked against tmol and which have not. Preparation needs RDKit, installed
+through the ``ligand`` extra. Reading a params file does not.
 
-What is in this package right now:
+Entry points, under upstream's names: :func:`prepare_ligands` (every residue
+of a structure the database does not hold), :func:`prepare_ligand_from_cif`,
+:func:`prepare_ligand_from_mol2`, :func:`prepare_ligand_from_smiles`,
+:func:`load_params_file`, :func:`inject_params_file` and
+:func:`write_params_file`.
 
-* :mod:`jtmol.ligand.params_file`: frozen-attrs parsers for the
-  ``.xtal-lig.mmff94.tmol`` YAML format. Pure-Python, no torch / no jax /
-  no RDKit.
-* :mod:`jtmol.ligand.params_io`: :func:`extend_db_from_yaml` extends
-  a :class:`ChemicalDatabase` with the atom_types + RawResidueType
-  parsed out of one or more YAML params files. The result is the seam
-  that :func:`jtmol.io.pose_stack_from_biotite.build_context_from_biotite`
-  consumes when called with ``ligand_params_files=[...]``.
+Open Babel is called where upstream calls it. Without it, preparing a
+residue raises an error naming the ``ligand`` extra. AtomWorks
+is replaced by :mod:`jtmol.ligand._atomworks_compat` and
+:mod:`jtmol.io.protonation`, and upstream's torch refinement of the embedded
+conformer by numpy code in :mod:`jtmol.ligand._conformer_generation` and
+:mod:`jtmol.ligand._lbfgs`.
 
-* :mod:`jtmol.ligand.atom_typing`: a faithful RDKit port of upstream's
-  ``assign_tmol_atom_types`` (the ~1568-line Rosetta generic-potential
-  classifier). Reads a MOL2 and assigns generic-potential atom types
-  (``CR``, ``Nim``, ``ClR``, …). Requires the optional ``ligand`` extra
-  (RDKit); the import is guarded so ``import jtmol.ligand`` still works
-  without RDKit installed.
-
-* :mod:`jtmol.ligand.residue_builder`: MOL2 → scoreable params. Ports
-  upstream's ICOOR-tree builder (BFS atom tree + internal coordinates) and
-  serialises atoms + bonds + ICOORs + MMFF94 charges to a
-  ``*.xtal-lig.mmff94.tmol`` file. :func:`mol2_to_params` is the one-call
-  entry (MOL2 in, params file out). Verified score-identical to the shipped
-  cdk2 params on the real protein-ligand complex. Requires the ``ligand``
-  extra (RDKit), guarded so the base import still works without it.
-
-What is **deferred** to a follow-up:
-
-* The full SMILES/CIF perception path (xyz2mol bond perception, dimorphite
-  protonation, chi-topology sampling). The MOL2 path above needs none of
-  it: a clean MOL2 already carries bonds, coords, and (via RDKit) MMFF94
-  charges.
+The modules without an underscore are a second, smaller route:
+:mod:`~jtmol.ligand.params_file` and :mod:`~jtmol.ligand.params_io` read a
+``.tmol`` file into a chemical database, and
+:mod:`~jtmol.ligand.atom_typing` and :mod:`~jtmol.ligand.residue_builder`
+write one from MOL2 or SMILES (:func:`mol2_to_params`,
+:func:`smiles_to_params`).
 """
 
 from __future__ import annotations
@@ -70,6 +54,41 @@ __all__ = [
     "build_ligand_params_dict",
     "write_ligand_params",
 ]
+
+# Upstream tmol 1.0's entry points. They need RDKit, so they resolve on first
+# use and the base package stays importable without it.
+_UPSTREAM_EXPORTS = {
+    "FRAGMENT_ID_ANNOTATION": "_fragmentation",
+    "LigandPreparationError": "_preparation",
+    "NonStandardResidueInfo": "_detect",
+    "TMOL_FORMAT_VERSION": "_params_file",
+    "inject_params_file": "_params_file",
+    "inject_params_files": "_params_file",
+    "ligand_smiles_from_atom_array": "_structure_to_smiles",
+    "load_params_file": "_params_file",
+    "nonstandard_residue_info_from_mol2": "_detect",
+    "nonstandard_residue_info_from_smiles_via_mol2": "_detect",
+    "prepare_ligand_from_cif": "_preparation",
+    "prepare_ligand_from_mol2": "_preparation",
+    "prepare_ligand_from_smiles": "_preparation",
+    "prepare_ligands": "_preparation",
+    "prepare_single_ligand": "_preparation",
+    "smiles_from_block_type": "_block_type_smiles",
+    "smiles_from_pose_stack": "_block_type_smiles",
+    "write_params_file": "_params_io",
+    "write_params_from_mol2": "_params_io",
+}
+__all__ += list(_UPSTREAM_EXPORTS)
+
+
+def __getattr__(name):
+    module = _UPSTREAM_EXPORTS.get(name)
+    if module is None:
+        raise AttributeError(f"module 'jtmol.ligand' has no attribute {name!r}")
+    import importlib
+
+    return getattr(importlib.import_module(f"jtmol.ligand.{module}"), name)
+
 
 # Atom typing needs RDKit (optional `ligand` extra). Guard the import so
 # the base package stays importable without it; the names appear in

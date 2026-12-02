@@ -1,10 +1,10 @@
-"""Construct a ``PoseStack`` from a canonical-form dict -- pure numpy.
+"""Construct a ``PoseStack`` from a canonical-form dict.
 
 Upstream reference: ``tmol/io/pose_stack_construction.py`` (torch, with
 helper modules in ``tmol/io/details/`` doing disulfide resolution, HIS
 tautomer resolution, left-justification, missing-atom building, etc.).
 
-The JAX port does a lean version of those details:
+jtmol does a lean version of those details:
 
 * Chain termini are detected from per-residue ``chain_id`` (when the
   canonical-form dict carries one) and the first / last residue of each
@@ -20,21 +20,20 @@ The JAX port does a lean version of those details:
   ``resolve_his_tautomerization``.
 * Disulfide detection: if two CYS residues' SG atoms are within 2.5 Å of
   each other, both are promoted to CYD. Mirrors upstream's
-  ``find_disulfides``.
-* Atoms whose canonical-slot is not present in the input (the common
-  case is H1/H2/H3 added by the N-term variant and OXT added by the
-  C-term variant when the source PDB does not provide them) are built
-  from the residue's icoor tree, superposed onto the available
-  backbone frame via a Kabsch-like alignment. When a PDB *does*
-  provide those atoms (as 1ubq does), their authored coordinates are
-  used directly.
-* Non-leaf atoms (any atom that is a parent of another atom in the icoor
-  tree) must be present in the input; if they are missing the builder
-  raises ``ValueError`` with the same wording upstream uses. Leaf atoms
-  (hydrogens, backbone O, OXT, ND1/NE2 termini on HIS variants) may be
-  absent and are built from ideal coords.
-* ``left_justify_canonical_form`` has no analogue -- we accept the
-  residues in the layout the caller provides.
+  ``find_disulfides``. D-cysteines pair like L ones, with each other and
+  with L ones.
+* Metal coordination: each ion's geometry type, its donors and its site
+  virtual atoms (``jtmol.io.metal_detection``).
+* Protonation states read from the hydrogens present: the deprotonated
+  forms and the neutral amino terminus.
+* An atom the input lacks is built if it is a leaf, that is, if no other
+  atom is built from it: a hydrogen, a backbone O, an OXT. The common case
+  is H1/H2/H3 of the N-term variant and OXT of the C-term variant. Each is
+  placed from three present atoms at its residue type's internal
+  coordinates (``jtmol.io.build_missing_leaf_atoms``). A missing atom that
+  is not a leaf raises ``ValueError``.
+* ``left_justify_canonical_form`` has no analogue: the residues are
+  taken in the layout the caller provides.
 
 The primary API:
 
@@ -51,20 +50,27 @@ with ``canonical_form_dict`` having:
   -- overrides the NaN-sniffing fallback. An atom is treated as "present"
   iff ``atom_is_present[p, r, a]`` is True.
 - ``"res_name"`` (or ``"res_names"``): ``list[list[str]]`` of 3-letter
-  codes. If omitted we fall back to ``"res_types"`` (an int array of
-  canonical-ordering indices) combined with the provided
+  codes. If omitted, ``"res_types"`` (an int array of
+  canonical-ordering indices) is used, combined with the provided
   :class:`CanonicalOrdering` (passed via the dict under the key
   ``"canonical_ordering"``).
 - ``"chain_id"`` (optional): ``int[n_poses, max_n_res]`` per-residue
-  chain index. Used for termini detection; if absent we fall back to
-  the ``chain_id`` kwarg (per-pose sequences) or assume a single chain.
+  chain index. Used for termini detection; if absent, the ``chain_id``
+  kwarg (per-pose sequences) is used, or else a single chain is assumed.
 """
 
 from __future__ import annotations
 
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
+import logging
+
 import numpy as np
+
+from jtmol.pose.pdb_info import DEFAULT_ATOM_B_FACTOR, DEFAULT_ATOM_OCCUPANCY
+from jtmol.types import as_jnp
+
+logger = logging.getLogger(__name__)
 
 
 # --------------------------------------------------------------------------- #
@@ -88,14 +94,9 @@ def _normalise_res_names(
     if "res_name" in cf or "res_names" in cf:
         raw = cf.get("res_name", cf.get("res_names"))
         if isinstance(raw, np.ndarray):
-            res_names = [
-                [str(x) if x is not None else "" for x in row]
-                for row in raw.tolist()
-            ]
+            res_names = [[str(x) if x is not None else "" for x in row] for row in raw.tolist()]
         else:
-            res_names = [
-                [str(x) if x is not None else "" for x in row] for row in raw
-            ]
+            res_names = [[str(x) if x is not None else "" for x in row] for row in raw]
         # Pad rows to max_n_res.
         for row in res_names:
             while len(row) < max_n_res:
@@ -142,9 +143,9 @@ def _bt_name_index(pbt: Any) -> Dict[str, int]:
 def _bt_name3_index(pbt: Any) -> Dict[str, int]:
     """Map ``name3`` -> first-matching *base* block-type index in ``pbt``.
 
-    For the default palette (which now includes termini variants) we
-    prefer the base residue (``name == name3``) over any variant so
-    non-terminal residues resolve to the un-patched block type.
+    The default palette includes termini variants. The base residue
+    (``name == name3``) wins over any variant, so non-terminal residues
+    resolve to the un-patched block type.
     """
     mapping: Dict[str, int] = {}
     # First pass: base (un-patched) residues, which have name == name3.
@@ -163,9 +164,7 @@ def _bt_name3_index(pbt: Any) -> Dict[str, int]:
     return mapping
 
 
-def _build_variant_lookup(
-    pbt: Any, bt_name_index: Dict[str, int]
-) -> Dict[str, Dict[str, int]]:
+def _build_variant_lookup(pbt: Any, bt_name_index: Dict[str, int]) -> Dict[str, Dict[str, int]]:
     """Return ``{base_name: {variant_tag: bt_ind}}`` where ``variant_tag``
     is one of ``""``, ``"nterm"``, ``"cterm"``, ``"cterm:nterm"``.
 
@@ -188,86 +187,118 @@ def _build_name3_special_case_lookup(pbt: Any) -> Dict[str, Dict[str, str]]:
 
     Used to pick a base-name (``HIS_POS``, ``HIS_D``, ``HIS``, ``CYS``,
     ``CYD``, ...) for a residue whose 3-letter code is ``name3``. The
-    inner dict keys mirror upstream's ``_map_spcase_var_to_int``:
+    inner keys are those of ``jtmol.database.chemical.special_case_key``:
 
     - ``"default"``       -- base type (e.g. HIS, CYS)
     - ``"cyd"``           -- CYD (disulfide CYS)
     - ``"hisd"``          -- HIS_D (ND1 protonated)
     - ``"hispos"``        -- HIS_POS (both NE2 and ND1 protonated)
+    - ``"dep"``           -- the form without its titratable hydrogen
+    - a geometry name     -- a metal ion's type for that coordination geometry
 
-    Entries without an explicit key inherit the ``"default"`` base.
-    For residues that only have one base (ALA, GLY, ...) the inner
-    dict will just have ``{"default": "ALA"}`` etc.
+    A D residue's forms take the keys of the L forms they mirror. For
+    residues that only have one base (ALA, GLY, ...) the inner dict is
+    ``{"default": "ALA"}`` etc.
     """
     # Map from base_name -> name3 (3-letter code that the base belongs to)
     # using the block-type metadata that ships with the palette.
+    from jtmol.database.chemical import special_case_key
+
     bases_for_name3: Dict[str, List[str]] = {}
+    key_of_base: Dict[str, str] = {}
     for bt in getattr(pbt, "active_block_types", ()) or ():
         n3 = getattr(bt, "name3", None) or getattr(bt, "name", None)
         base = getattr(bt, "base_name", None) or getattr(bt, "name", None)
+        if getattr(bt, "is_ligand_fragment", False):
+            # a fragment's base name is the ligand it was cut from
+            base = bt.name
         if n3 is None or base is None:
             continue
         n3 = str(n3)
         base = str(base)
-        # Only track *base* (no-termini) rows so we don't double-add.
+        # Only *base* (no-termini) rows, so that none is added twice.
         if ":" in str(getattr(bt, "name", "")):
             continue
         bases_for_name3.setdefault(n3, [])
         if base not in bases_for_name3[n3]:
             bases_for_name3[n3].append(base)
-
-    def _spcase_key(base: str, name3: str) -> str:
-        if base == "CYD":
-            return "cyd"
-        if base == "HIS_D":
-            return "hisd"
-        if base == "HIS_POS":
-            return "hispos"
-        # The "default" base is whichever one matches the name3 literally
-        # (HIS for HIS, CYS for CYS, ALA for ALA, ...).
-        if base == name3:
-            return "default"
-        return "other:" + base
+            key_of_base[base] = special_case_key(bt)
 
     out: Dict[str, Dict[str, str]] = {}
     for n3, bases in bases_for_name3.items():
         entry: Dict[str, str] = {}
         for base in bases:
-            entry[_spcase_key(base, n3)] = base
-        # Ensure a default exists: fall back to the name3 itself or the
-        # first base-name we saw.
-        if "default" not in entry:
-            entry["default"] = n3 if n3 in bases else bases[0]
+            entry.setdefault(key_of_base[base], base)
+        # A metal ion has one type per geometry and no default form.
+        entry.setdefault("default", bases[0])
         out[n3] = entry
     return out
+
+
+# The patches that cap the down (N-terminal, 5') and up (C-terminal, 3')
+# ends of a chain, as in upstream's CanonicalOrdering.
+_DOWN_TERMINUS_TAGS = ("nterm", "na5prime")
+_UP_TERMINUS_TAGS = ("cterm", "na3prime")
 
 
 def _variant_bt_for_terminus(
     variants: Dict[str, int],
     is_nterm: bool,
     is_cterm: bool,
+    has_phosphate: bool = False,
 ) -> Optional[int]:
     """Pick the right block-type index for a (nterm, cterm) state.
+
+    ``has_phosphate`` says the input gives the residue a P atom: a 5'
+    nucleotide then keeps its phosphate (``na5primephos``), which is the
+    variant upstream selects for those atoms.
 
     Returns ``None`` if no suitable variant exists (caller should
     fall back to the base block type).
     """
-    if is_nterm and is_cterm:
-        # Single-residue chain; try both-terminal variant first.
-        for key in ("cterm:nterm", "nterm:cterm"):
-            if key in variants:
-                return variants[key]
-        # Fall back to one-terminal variant (cterm > nterm arbitrary).
-        if "cterm" in variants:
-            return variants["cterm"]
-        if "nterm" in variants:
-            return variants["nterm"]
-        return None
-    if is_nterm:
-        return variants.get("nterm")
-    if is_cterm:
-        return variants.get("cterm")
-    return None  # non-terminal -> use base
+    tags = {tag for key in variants for tag in key.split(":") if tag}
+    down = next((tag for tag in _DOWN_TERMINUS_TAGS if tag in tags), None)
+    if has_phosphate and "na5primephos" in tags:
+        down = "na5primephos"
+    up = next((tag for tag in _UP_TERMINUS_TAGS if tag in tags), None)
+    wanted = {tag for tag, on in ((down, is_nterm), (up, is_cterm)) if on and tag}
+    if not wanted:
+        return None  # non-terminal -> use base
+    for key, bt_ind in variants.items():
+        if set(key.split(":")) == wanted:
+            return bt_ind
+    # A single-residue chain whose type has no both-ends variant.
+    for tag in (up, down):
+        if tag in variants:
+            return variants[tag]
+    return None
+
+
+def _variant_bt_for_attachments(
+    pbt: Any,
+    variants: Dict[str, int],
+    atoms: set,
+    is_nterm: bool,
+    is_cterm: bool,
+) -> Optional[int]:
+    """The form of a residue whose ``conj_`` connections sit at exactly
+    ``atoms``, or None.
+
+    Among those, the form with the most terminus patches the residue's place
+    in its chain allows. A residue attached through its own chain-end atom
+    has no terminus form there, so the plain form is taken.
+    """
+    allowed = ({"nterm"} if is_nterm else set()) | ({"cterm"} if is_cterm else set())
+    best, best_score = None, -1
+    for tag, bt_ind in variants.items():
+        block_type = pbt.active_block_types[bt_ind]
+        attached = {c.atom for c in block_type.connections if c.name.startswith("conj_")}
+        termini = set(tag.split(":")) & {"nterm", "cterm"}
+        if attached != atoms or not termini <= allowed:
+            continue
+        if len(termini) > best_score:
+            best, best_score = bt_ind, len(termini)
+    return best
 
 
 def _canonical_to_variant_map(
@@ -287,12 +318,10 @@ def _canonical_to_variant_map(
 
     ``bt_atoms`` is the variant block type's own atom-name ordering;
     ``bt_aliases`` is its ``aliases_map``. The returned array has
-    length ``len(bt_atoms)``, and each entry tells us which canonical
+    length ``len(bt_atoms)``, and each entry is the canonical
     slot to read from for that variant-atom position.
     """
-    can_name_to_idx: Dict[str, int] = {
-        n: i for i, n in enumerate(co_atom_names)
-    }
+    can_name_to_idx: Dict[str, int] = {n: i for i, n in enumerate(co_atom_names)}
     # Aliases: make the canonical name for each alias resolve to the
     # same slot; don't override existing mappings.
     for alias, canonical in co_aliases.items():
@@ -381,11 +410,13 @@ def _resolve_his_spcase(
 def _resolve_disulfide_pairs(
     real_r_inds: List[int],
     real_name3s: List[str],
-    co_atom_names_for_cys: Tuple[str, ...],
+    sg_slots: Dict[str, int],
     atom_is_present: np.ndarray,
     coords: np.ndarray,
     pose_idx: int,
     cutoff_dis: float = 2.5,
+    declared: Sequence[Tuple[int, int]] = (),
+    find_additional: bool = True,
 ) -> Tuple[List[int], List[Tuple[int, int]]]:
     """Return ``(paired_flags, pairs)`` for CYS residues at this pose.
 
@@ -404,12 +435,16 @@ def _resolve_disulfide_pairs(
     is within ``cutoff_dis``. Mirrors upstream's ``find_disulf_numba``.
     """
     paired = [0] * len(real_r_inds)
-    pairs: List[Tuple[int, int]] = []
-    if "SG" not in co_atom_names_for_cys:
-        return paired, pairs
-    sg_slot = co_atom_names_for_cys.index("SG")
-    cys_ks = [k for k, n3 in enumerate(real_name3s) if n3 == "CYS"]
-    if len(cys_ks) < 2:
+    pairs: List[Tuple[int, int]] = list(declared)
+    for k in (k for pair in pairs for k in pair):
+        if paired[k]:
+            raise ValueError(
+                f"residue {k} of pose {pose_idx} is in more than one declared disulfide"
+            )
+        paired[k] = 1
+    # ``sg_slots`` gives the SG slot of each cysteine class, L and D.
+    cys_ks = [k for k, n3 in enumerate(real_name3s) if n3 in sg_slots]
+    if not find_additional or len(cys_ks) < 2:
         return paired, pairs
 
     cutoff2 = cutoff_dis * cutoff_dis
@@ -417,9 +452,10 @@ def _resolve_disulfide_pairs(
         if paired[k_i]:
             continue
         r_i = real_r_inds[k_i]
-        if not bool(atom_is_present[pose_idx, r_i, sg_slot]):
+        sg_i = sg_slots[real_name3s[k_i]]
+        if not bool(atom_is_present[pose_idx, r_i, sg_i]):
             continue
-        c_i = coords[pose_idx, r_i, sg_slot]
+        c_i = coords[pose_idx, r_i, sg_i]
         best_j = -1
         best_d2 = None
         for j_idx in range(i_idx + 1, len(cys_ks)):
@@ -427,9 +463,10 @@ def _resolve_disulfide_pairs(
             if paired[k_j]:
                 continue
             r_j = real_r_inds[k_j]
-            if not bool(atom_is_present[pose_idx, r_j, sg_slot]):
+            sg_j = sg_slots[real_name3s[k_j]]
+            if not bool(atom_is_present[pose_idx, r_j, sg_j]):
                 continue
-            c_j = coords[pose_idx, r_j, sg_slot]
+            c_j = coords[pose_idx, r_j, sg_j]
             d2 = float(np.sum((c_i - c_j) ** 2))
             if d2 < cutoff2 and (best_d2 is None or d2 < best_d2):
                 best_d2 = d2
@@ -441,224 +478,170 @@ def _resolve_disulfide_pairs(
     return paired, pairs
 
 
-def _kabsch_align(
-    src: np.ndarray, dst: np.ndarray
-) -> Tuple[np.ndarray, np.ndarray]:
-    """Return ``(R, t)`` such that ``src @ R.T + t`` best-aligns ``src``
-    onto ``dst`` (same shape ``(n, 3)``). Standard Kabsch; works for
-    any ``n >= 1`` but requires ``n >= 3`` for a unique rotation.
-    """
-    src = np.asarray(src, dtype=np.float64)
-    dst = np.asarray(dst, dtype=np.float64)
-    src_c = src.mean(axis=0)
-    dst_c = dst.mean(axis=0)
-    H = (src - src_c).T @ (dst - dst_c)
-    U, _, Vt = np.linalg.svd(H)
-    # Handle reflection.
-    d = np.sign(np.linalg.det(Vt.T @ U.T))
-    D = np.eye(3)
-    D[2, 2] = d
-    R = Vt.T @ D @ U.T
-    t = dst_c - src_c @ R.T
-    return R.astype(np.float32), t.astype(np.float32)
+# Upstream's order of a class's forms on its variant axis. CYD and HIS_D
+# share a rank and never share a class.
+_FORM_RANK = {"default": 0, "cyd": 1, "hisd": 1, "hispos": 2, "dep": 4}
+
+_NEUTRAL_TERMINUS = "nterm_neutral"
 
 
-def _is_leaf_atom_for_bt(bt: Any) -> np.ndarray:
-    """Return ``bool[n_atoms]`` marking each atom as "leaf" in the icoor
-    tree (i.e. not a parent of any other atom).
+class _ClassForms:
+    """What the forms of one io class say about its hydrogens and donors."""
 
-    Mirrors upstream's ``_annotate_block_type_atom_is_leaf_atom``:
-    an atom is a leaf iff nothing else uses it as a parent/grandparent.
-    We also mark any atom that serves as the fourth atom of a named
-    dihedral (e.g. OE1 on GLU) as non-leaf so the upstream behaviour of
-    refusing to build a missing chi-defining atom is preserved -- but
-    only for heavy atoms; hydroxyl hydrogens are still leaves.
-    """
-    atoms = list(bt.atoms)
-    n = len(atoms)
-    atom_name_to_idx = {a.name: i for i, a in enumerate(atoms)}
+    def __init__(self):
+        # special_case_key -> canonical indices of its hydrogens, over every
+        # terminus variant, and of the atoms that can donate to a metal
+        self.hydrogens: Dict[str, set] = {}
+        self.donates: Dict[str, set] = {}
+        # canonical index of each hydrogen's heavy atom
+        self.parent: Dict[int, int] = {}
+        # canonical indices of the connection atoms
+        self.linked: set = set()
+        # canonical index of a backbone nitrogen that carries one hydrogen
+        self.amine: Optional[int] = None
+        self.is_metal = False
+        self.is_polymer = False
+        # base names of the class's types, a D type under its L name
+        self.l_bases: set = set()
 
-    is_parent = np.zeros(n, dtype=bool)
-    icoors = list(getattr(bt, "icoors", ()) or ())
-    # Only the *immediate* parent link makes an atom non-leaf (mirrors
-    # upstream's ``icoors_ancestors[:, 0]`` indexing). Grandparent /
-    # great-grandparent references are just coordinate-frame anchors
-    # and don't imply that the referenced atom has a dependent.
-    for ic in icoors:
-        p = getattr(ic, "parent", None)
-        if p is None:
+    def finish(self):
+        hydrogens = self.hydrogens
+        self.all_h = sorted(set().union(*hydrogens.values())) if hydrogens else []
+        dep = hydrogens.get("dep", set())
+        self.titratable = sorted(
+            set().union(*(h for k, h in hydrogens.items() if k != "dep")) - dep
+            if "dep" in hydrogens
+            else ()
+        )
+        self.expecting = {
+            k for k, h in hydrogens.items() if k != "dep" and h & set(self.titratable)
+        }
+        shared = set.intersection(*hydrogens.values()) if hydrogens else set()
+        # A connection atom's hydrogen count depends on what it is bonded to.
+        self.shared = sorted(h for h in shared if self.parent.get(h) not in self.linked)
+
+
+_CLASS_FORMS: Dict[Tuple[int, int], Tuple[Any, Any, Dict[str, _ClassForms]]] = {}
+
+
+def _class_forms(co: Any, chem_db: Any) -> Dict[str, _ClassForms]:
+    """Per io class of ``co``, the hydrogens and metal donors of its forms."""
+    hit = _CLASS_FORMS.get((id(co), id(chem_db)))
+    if hit is not None:
+        return hit[2]
+    from jtmol.database.chemical import l_base_name, special_case_key
+
+    atom_type = {at.name: at for at in chem_db.atom_types}
+    out: Dict[str, _ClassForms] = {}
+    for res in chem_db.residues:
+        index = co.restypes_atom_index_mapping.get(res.io_equiv_class)
+        if index is None:
             continue
-        # Skip self-referential root records (parent == name).
-        if p == getattr(ic, "name", None):
-            continue
-        if p in atom_name_to_idx:
-            is_parent[atom_name_to_idx[p]] = True
+        forms = out.setdefault(res.io_equiv_class, _ClassForms())
+        tags = res.name.split(":")[1:]
+        key = special_case_key(res)
+        forms.l_bases.add(l_base_name(res))
+        forms.is_metal |= bool(res.metal_sites)
+        forms.is_polymer |= bool(res.properties.polymer.is_polymer)
+        forms.linked.update(index[c.atom] for c in res.connections if c.atom in index)
+        element = {}
+        for a in res.atoms:
+            at = atom_type.get(a.atom_type)
+            if a.name not in index or at is None:
+                continue
+            element[a.name] = at.element
+            # A neutral amino terminus is chosen from the count on its
+            # nitrogen, not from this table.
+            if key not in _FORM_RANK or _NEUTRAL_TERMINUS in tags:
+                continue
+            if at.element == "H":
+                forms.hydrogens.setdefault(key, set()).add(index[a.name])
+            if at.is_metal_donor:
+                forms.donates.setdefault(key, set()).add(index[a.name])
+        on = {}
+        for a, b, *_ in res.bonds:
+            for h, heavy in ((a, b), (b, a)):
+                if element.get(h) == "H" and element.get(heavy, "H") != "H":
+                    forms.parent[index[h]] = index[heavy]
+                    on[heavy] = on.get(heavy, 0) + 1
+        if (
+            key == "default"
+            and not tags
+            and res.properties.polymer.backbone_type == "alpha_aa"
+            and forms.amine is None
+        ):
+            down = {c.name: c.atom for c in res.connections}.get("down")
+            if on.get(down) == 1:
+                forms.amine = index[down]
+    for forms in out.values():
+        forms.finish()
+    _CLASS_FORMS[(id(co), id(chem_db))] = (co, chem_db, out)
+    return out
 
-    # Fourth torsion atom on dihedrals (GLU OE1 / ASP OD1 / ...); upstream
-    # counts these as non-leaf because rebuilding them with a 180-degree
-    # guess gives nonsense energies. Hydrogens are the exception because
-    # the hydroxyl-dihedral build is already fuzzy.
-    torsions = getattr(bt, "torsions", None) or getattr(bt, "ordered_torsions", None)
-    is_hydrogen = np.array(
-        [
-            (getattr(a, "element", None) == "H")
-            or (getattr(a, "atom_type", "") in ("Hpol", "Hapo", "HN", "Haro"))
-            # fallback: atom name starts with H (robust across type-lib variants)
-            or str(getattr(a, "name", "")).startswith("H")
-            for a in atoms
-        ],
-        dtype=bool,
+
+def _form_from_hydrogens(forms: _ClassForms, key: str, present: np.ndarray):
+    """A residue's form read from the hydrogens it presents.
+
+    Returns ``(key, has_h, complete)``. A residue that presents every
+    hydrogen its forms share and none of the titratable ones is deprotonated;
+    one presenting fewer keeps ``key``, since a file that draws only some
+    hydrogens says nothing by leaving one out. This is upstream's
+    ``_select_protonation_variants``.
+    """
+    has_h = bool(present[forms.all_h].any())
+    complete = bool(present[forms.shared].all())
+    if key in forms.expecting and has_h and complete and not present[forms.titratable].any():
+        key = "dep"
+    return key, has_h, complete
+
+
+def _neutral_terminus_patches(chem_db: Any, classes: Sequence[str]):
+    """The neutral amino terminus patch, scoped to each base type of ``classes``.
+
+    The database's patch applies to no type, so its forms exist only for an
+    input that asks for them.
+    """
+    import attr
+
+    if not classes:
+        return ()
+    patch = next(v for v in chem_db.variants if v.display_name == _NEUTRAL_TERMINUS)
+    return tuple(
+        attr.evolve(
+            patch,
+            name=f"{patch.name}_{res.name}",
+            applies_to=attr.evolve(patch.applies_to, base_names=(res.name,)),
+        )
+        for res in chem_db.residues
+        if res.name == res.base_name and res.io_equiv_class in classes
     )
-    if torsions is not None:
-        for tors in torsions:
-            fourth = getattr(tors, "d", None)
-            if fourth is None:
-                continue
-            fname = getattr(fourth, "atom", None) or getattr(fourth, "name", None)
-            if fname is not None and fname in atom_name_to_idx:
-                idx = atom_name_to_idx[fname]
-                if not is_hydrogen[idx]:
-                    is_parent[idx] = True
-
-    is_leaf = np.logical_not(is_parent)
-    # Fewer than 3 atoms -> we can't build anything from ideal coords.
-    if n <= 3:
-        is_leaf[:] = False
-    return is_leaf
 
 
-def _fill_missing_from_ideal(
-    ideal: np.ndarray,
-    actual: np.ndarray,
-    present_mask: np.ndarray,
-) -> np.ndarray:
-    """Build a filled-in coord array aligned with ``actual`` where
-    ``present_mask`` is True, and aligned-ideal values elsewhere.
-
-    ``ideal``, ``actual`` both shape ``(n, 3)``; ``present_mask`` is
-    ``bool[n]``. When there are < 3 present atoms, the returned
-    coord for absent atoms is ``actual`` (i.e. unchanged -- leaves
-    the zero fill in place) so callers can decide to fall back.
-    """
-    filled = actual.copy()
-    ok = np.where(present_mask)[0]
-    if ok.shape[0] >= 3:
-        R, t = _kabsch_align(ideal[ok], actual[ok])
-        missing = np.where(~present_mask)[0]
-        if missing.size > 0:
-            filled[missing] = ideal[missing] @ R.T + t
-    return filled
+_PATCHED_PBTS: Dict[Tuple[int, Tuple[str, ...]], Tuple[Any, Any]] = {}
+_MAX_PATCHED_PBTS = 32
 
 
-def _fill_missing_from_icoors(
-    bt: Any,
-    actual: np.ndarray,
-    present_mask: np.ndarray,
-    conn_atom_xyz: Optional[Dict[str, np.ndarray]] = None,
-) -> Tuple[np.ndarray, np.ndarray]:
-    """Build missing atoms from the icoor tree using present parent /
-    grand-parent / great-grand-parent coordinates.
-
-    This mirrors upstream's ``gen_pose_leaf_atoms``: for each missing
-    atom, fetch the placed coordinates of its three ancestors (parent,
-    grand_parent, great_grand_parent) and apply ``build_coordinate`` with
-    the atom's stored ``(phi, theta, d)``. Atoms whose ancestors are all
-    present are built in a single sweep; atoms whose ancestors are
-    themselves missing can still be built in subsequent passes after
-    their immediate ancestor has been placed (H1 -> H2 -> H3 on
-    MET:nterm is the canonical example).
-
-    When an ancestor name is a connection name (e.g. ``"down"`` for the
-    previous residue's C), the optional ``conn_atom_xyz`` dict supplies
-    the cross-block coordinate. This is the difference between
-    backbone-H placement working (an ALA at the middle of a chain has
-    a real prev-C to reference) and failing (the first residue in a
-    chain has no prev-C; we mark the H as "leaf" and let it fall
-    through to Kabsch alignment, which gives a sane geometry).
-
-    Returns ``(new_coords, newly_filled_mask)``. Atoms whose ancestors
-    can't be fully resolved are left unchanged.
-    """
-    from jtmol.chemical.ideal_coords import frame_from_coords, rot_x, rot_z, trans_z
-
-    filled = actual.copy()
-    n_bt = filled.shape[0]
-    newly_filled = np.zeros(n_bt, dtype=bool)
-
-    # Collect icoor records keyed by atom name.
-    icoors = list(getattr(bt, "icoors", ()) or ())
-    atoms = list(bt.atoms)
-    atom_name_to_idx = {a.name: i for i, a in enumerate(atoms)}
-
-    ic_for_atom: Dict[int, Any] = {}
-    for ic in icoors:
-        nm = getattr(ic, "name", None)
-        if nm is not None and nm in atom_name_to_idx:
-            ic_for_atom.setdefault(atom_name_to_idx[nm], ic)
-
-    def _ancestor_xyz(name: str, placed_mask: np.ndarray) -> Optional[np.ndarray]:
-        """Resolve an ancestor name to a 3-vec, or None if unresolvable.
-
-        Two cases:
-        1. ``name`` is an atom name in this block — read from ``filled``
-           if the atom is currently placed.
-        2. ``name`` is a connection name (e.g. ``"down"`` or ``"up"``) —
-           look it up in ``conn_atom_xyz``, which the caller pre-fills
-           with the corresponding cross-block atom position.
-        """
-        idx = atom_name_to_idx.get(name, -1)
-        if idx >= 0:
-            if placed_mask[idx]:
-                return filled[idx, :3].astype(np.float32)
-            return None
-        if conn_atom_xyz is not None and name in conn_atom_xyz:
-            xyz = conn_atom_xyz[name]
-            if xyz is not None:
-                return np.asarray(xyz, dtype=np.float32)
-        return None
-
-    # A simple iterative sweep: in each pass, try to build each missing
-    # atom whose three ancestors are now placed. Loop until no atom
-    # makes progress. N passes is O(tree depth), small in practice.
-    def _place_one(i: int) -> bool:
-        ic = ic_for_atom.get(i)
-        if ic is None:
-            return False
-        p_name = getattr(ic, "parent", None)
-        gp_name = getattr(ic, "grand_parent", None)
-        ggp_name = getattr(ic, "great_grand_parent", None)
-        if p_name is None or gp_name is None or ggp_name is None:
-            return False
-        # Root: parent == name (only N on the block-type root) -- nothing to do.
-        if p_name == getattr(ic, "name", None):
-            return False
-        placed_mask = present_mask | newly_filled
-        p_xyz = _ancestor_xyz(p_name, placed_mask)
-        gp_xyz = _ancestor_xyz(gp_name, placed_mask)
-        ggp_xyz = _ancestor_xyz(ggp_name, placed_mask)
-        if p_xyz is None or gp_xyz is None or ggp_xyz is None:
-            return False
-        phi = float(getattr(ic, "phi", 0.0))
-        theta = float(getattr(ic, "theta", 0.0))
-        d = float(getattr(ic, "d", 0.0))
-        ht = frame_from_coords(ggp_xyz, gp_xyz, p_xyz)
-        ht = ht @ rot_z(phi) @ rot_x(-theta) @ trans_z(d)
-        filled[i, 0] = ht[0, 3]
-        filled[i, 1] = ht[1, 3]
-        filled[i, 2] = ht[2, 3]
-        newly_filled[i] = True
-        return True
-
-    progress = True
-    while progress:
-        progress = False
-        for i in range(n_bt):
-            if present_mask[i] or newly_filled[i]:
-                continue
-            if _place_one(i):
-                progress = True
-
-    return filled, newly_filled
+def _with_patches(pbt: Any, patches: Sequence[Any]) -> Any:
+    """``pbt`` extended by the residue forms ``patches`` make; one object per
+    sequence of patches, so inputs needing the same forms share a palette."""
+    known = {v.name for v in pbt.chem_db.variants}
+    # In the order the patches were made, which is the order of the tags in a
+    # patched type's name.
+    patches = {v.name: v for v in patches if v.name not in known}
+    names = tuple(patches)
+    if not names:
+        return pbt
+    hit = _PATCHED_PBTS.get((id(pbt), names))
+    if hit is None:
+        chem_db = pbt.chem_db.with_variants_applied(patches.values())
+        added = chem_db.residues[len(pbt.chem_db.residues) :]
+        hit = (pbt, type(pbt).from_restypes(chem_db, [*pbt.active_block_types, *added]))
+        _PATCHED_PBTS[(id(pbt), names)] = hit
+        # A sweep over many structures would otherwise keep every palette;
+        # a pose holds its own, so the oldest can go.
+        if len(_PATCHED_PBTS) > _MAX_PATCHED_PBTS:
+            del _PATCHED_PBTS[next(iter(_PATCHED_PBTS))]
+    return hit[1]
 
 
 # --------------------------------------------------------------------------- #
@@ -671,23 +654,102 @@ def pose_stack_from_canonical_form(
     packed_block_types: Any,
     chain_id: Optional[Sequence[Sequence[Any]]] = None,
     res_num: Optional[Sequence[Sequence[int]]] = None,
+    find_additional_disulfides: bool = True,
+    find_additional_cyclic_closures: bool = True,
+    cyclic_closure_cutoff: float = 2.0,
+    find_additional_metal_coordination: bool = True,
+    packer_atoms: Optional[Any] = None,
 ) -> Any:
     """Build a :class:`PoseStack` from a canonical-form dict.
 
-    See the module docstring for the expected keys. Returns a
-    :class:`jtmol.pose.pose_stack.PoseStack` with
-    ``inter_residue_connections`` and ``inter_block_bondsep`` populated
-    via :meth:`PoseStackBuilder.from_block_types_and_coords`'s chain
-    adjacency approximation.
+    See the module docstring for the expected keys. Atoms the input lacks
+    are built from their residue type's internal coordinates
+    (``jtmol.io.build_missing_leaf_atoms``); a missing atom that other atoms
+    are built from raises ValueError.
+
+    With ``packer_atoms`` (given a block type, a mask of the atoms rotamer
+    packing places), a block missing only such atoms does not raise. The
+    return value is then ``(pose_stack, block_has_missing_atoms)``; the
+    atoms left for the packer hold NaN.
 
     Termini detection uses ``canonical_form_dict["chain_id"]`` when
     present; otherwise falls back to the ``chain_id`` kwarg. If neither
     is supplied, every residue is treated as belonging to the same
     chain "A" and only the first / last overall residues are tagged as
     terminal.
+
+    ``canonical_form_dict["disulfides"]`` and ``["cyclic_bonds"]`` declare
+    bonds as ``(pose, residue, residue)`` rows; for a cyclic bond the first
+    residue's up connection meets the second's down connection. With
+    ``find_additional_disulfides``, unpaired CYS whose SG atoms lie within
+    2.5 A are bonded too. With ``find_additional_cyclic_closures``, a chain
+    whose last residue's up atom (C) lies within ``cyclic_closure_cutoff`` of
+    its first residue's down atom (N) is closed head to tail: the two
+    residues are bonded and neither takes a terminus variant. This is
+    upstream's ``_find_cyclic_closures`` rule.
+
+    A residue's protonation state follows the hydrogens it presents: one
+    with its other hydrogens and without its titratable one is built
+    deprotonated (CYS_DEP, HIS_DEP, LYS_DEP, TYR_DEP), and a chain's first
+    residue with two hydrogens on its nitrogen takes the neutral amino
+    terminus.
+
+    Each metal ion takes the residue type of the coordination geometry its
+    donors fit best, and every donor atom is joined to the site it fills
+    (``jtmol.io.metal_detection``). ``canonical_form_dict["metal_coordination"]``
+    declares bonds as ``(pose, metal residue, donor residue, donor canonical
+    atom)`` rows, which hold whatever their length; with
+    ``find_additional_metal_coordination`` every donor in range is bonded as
+    well. The pose's packed block types are ``packed_block_types`` extended
+    by the residue forms the input needs: a donor with a connection for its
+    metal, a neutral amino terminus.
     """
-    # Local imports so this module imports cleanly even before sibling
-    # ports finish populating.
+    from jtmol.io.build_missing_leaf_atoms import (
+        build_missing_leaf_atoms,
+        missing_leaf_atom_plan,
+    )
+
+    pose_stack, missing, _ = _unfilled_pose_stack(
+        canonical_form_dict,
+        packed_block_types,
+        chain_id,
+        res_num,
+        find_additional_disulfides,
+        find_additional_cyclic_closures,
+        cyclic_closure_cutoff,
+        find_additional_metal_coordination,
+    )
+    plan = missing_leaf_atom_plan(pose_stack, missing, packer_atoms)
+    coords = build_missing_leaf_atoms(pose_stack.coords, plan)
+    if packer_atoms is None:
+        return pose_stack.replace(coords=coords)
+    unbuilt = missing.copy()
+    unbuilt[plan.pose, plan.atom] = False
+    if unbuilt.any():
+        coords = np.array(coords)
+        coords[unbuilt] = np.nan
+        coords = as_jnp(coords)
+    return pose_stack.replace(coords=coords), plan.packer_blocks
+
+
+def _unfilled_pose_stack(
+    canonical_form_dict,
+    packed_block_types,
+    chain_id,
+    res_num,
+    find_additional_disulfides,
+    find_additional_cyclic_closures,
+    cyclic_closure_cutoff,
+    find_additional_metal_coordination=True,
+):
+    """The pose of a canonical form before its missing atoms are built.
+
+    Returns the pose, with zeros for the atoms the input lacks,
+    ``missing`` (``bool[n_poses, n_atoms]``) marking them, and ``source``
+    (``int[n_poses, n_atoms, 2]``), the (residue, canonical atom) each atom
+    was read from, -1 where it has none.
+    """
+    # Imported here, not at module level.
     from jtmol.pose.pose_stack_builder import PoseStackBuilder
 
     pbt = packed_block_types
@@ -699,8 +761,7 @@ def pose_stack_from_canonical_form(
     coords = np.asarray(cf["coords"], dtype=np.float32)
     if coords.ndim != 4 or coords.shape[-1] != 3:
         raise ValueError(
-            f"coords must be [n_poses, max_n_res, max_n_can_atoms, 3]; "
-            f"got shape {coords.shape}."
+            f"coords must be [n_poses, max_n_res, max_n_can_atoms, 3]; got shape {coords.shape}."
         )
     n_poses, max_n_res, max_n_can_atoms, _ = coords.shape
 
@@ -748,8 +809,8 @@ def pose_stack_from_canonical_form(
                     aliases[alt_name] = names[idx]
             co_alias_maps[n3] = aliases
 
-    # Cache per-variant "variant-atom -> canonical-atom" index maps so
-    # we only compute them once per (name3, variant_tag) pair.
+    # Cache per-variant "variant-atom -> canonical-atom" index maps:
+    # one computation per (name3, variant_tag) pair.
     canon_map_cache: Dict[int, np.ndarray] = {}
 
     def _map_for_bt(bt_ind: int) -> np.ndarray:
@@ -758,41 +819,13 @@ def pose_stack_from_canonical_form(
             return cached
         bt = pbt.active_block_types[bt_ind]
         n3 = getattr(bt, "name3", None) or getattr(bt, "name", "")
-        co_names = (
-            co_atom_names_map.get(n3, tuple())
-            if co_atom_names_map is not None
-            else tuple()
-        )
+        co_names = co_atom_names_map.get(n3, tuple()) if co_atom_names_map is not None else tuple()
         co_aliases = co_alias_maps.get(n3, {})
         bt_atom_names = tuple(a.name for a in bt.atoms)
         bt_aliases = dict(getattr(bt, "aliases_map", {}) or {})
-        m = _canonical_to_variant_map(
-            co_names, co_aliases, bt_atom_names, bt_aliases
-        )
+        m = _canonical_to_variant_map(co_names, co_aliases, bt_atom_names, bt_aliases)
         canon_map_cache[bt_ind] = m
         return m
-
-    # Cache per-variant ideal coords.
-    ideal_cache: Dict[int, np.ndarray] = {}
-
-    def _ideal_for_bt(bt_ind: int) -> np.ndarray:
-        cached = ideal_cache.get(bt_ind)
-        if cached is not None:
-            return cached
-        bt = pbt.active_block_types[bt_ind]
-        ic = getattr(bt, "ideal_coords", None)
-        if ic is None:
-            from jtmol.chemical.ideal_coords import build_ideal_coords
-
-            ic = build_ideal_coords(bt)
-        ic_arr = np.asarray(ic, dtype=np.float32)
-        # The residue's ideal_coords is defined over all icoors
-        # (atoms + connections); take only the first n_atoms rows.
-        n_a = len(bt.atoms)
-        if ic_arr.shape[0] > n_a:
-            ic_arr = ic_arr[:n_a]
-        ideal_cache[bt_ind] = ic_arr
-        return ic_arr
 
     # ------------------------------------------------------------------
     # Per-pose chain id lookup (for termini detection).
@@ -810,28 +843,46 @@ def pose_stack_from_canonical_form(
     # ------------------------------------------------------------------
     block_type_inds_per_pose: List[np.ndarray] = []
     coords_per_pose: List[np.ndarray] = []
+    source_per_pose: List[np.ndarray] = []
     chain_per_pose: List[List[Any]] = []
     resnum_per_pose: List[List[int]] = []
-    res_name_per_pose: List[List[str]] = []
     # Disulfide pairs collected per pose: list-of-tuples ``(k_i, k_j)``
     # giving the two CYD half indices in the *real-residue* list (i.e.
     # the same index space as ``block_type_inds_per_pose[p]``). Passed
     # through to PoseStackBuilder so the dslf inter-residue connection
     # gets wired before bondsep is computed.
     disulfide_pairs_per_pose: List[List[Tuple[int, int]]] = []
+    covalent_per_pose: List[List[tuple]] = []
+    not_connected_per_pose: List[np.ndarray] = []
+    metal_conns_per_pose: List[List[Tuple[int, int, int, int]]] = []
+    placed_per_pose: List[np.ndarray] = []
+    cyclic_per_pose: List[List[Tuple[int, int]]] = []
+    ins_codes_per_pose: List[List[str]] = []
+    occupancy_per_pose: List[np.ndarray] = []
+    b_factor_per_pose: List[np.ndarray] = []
 
-    chain_input_is_per_pose = (
-        chain_id is not None and len(chain_id) == n_poses
-    )
-    resnum_input_is_per_pose = (
-        res_num is not None and len(res_num) == n_poses
-    )
+    chain_input_is_per_pose = chain_id is not None and len(chain_id) == n_poses
+    resnum_input_is_per_pose = res_num is not None and len(res_num) == n_poses
 
     def _default_chain_row(p: int, n_real: int) -> List[str]:
         return ["A"] * n_real
 
     def _default_resnum_row(p: int, n_real: int) -> List[int]:
         return list(range(1, n_real + 1))
+
+    from jtmol.io.metal_detection import donor_patches
+
+    class_forms = _class_forms(co, pbt.chem_db)
+    # The cysteine classes, L and D, which pair with each other alike.
+    sg_slots = {
+        n3: co.atom_index(n3, "SG")
+        for n3, forms in class_forms.items()
+        if "CYS" in forms.l_bases and co.atom_index(n3, "SG") >= 0
+    }
+    # What each pose's residues were decided to be, and the residue forms
+    # those decisions need that the palette lacks.
+    decided: list = []
+    patches: list = []
 
     for p in range(n_poses):
         # -- First pass: collect the 'real' residue indices (those with
@@ -855,53 +906,260 @@ def pose_stack_from_canonical_form(
         # -- Determine termini flags per real residue index.
         is_nterm_flags: List[bool] = [False] * real_res_count
         is_cterm_flags: List[bool] = [False] * real_res_count
+        # A non-polymer residue (an ion listed in a protein's chain) is no
+        # terminus itself and ends the polymer on either side of it.
+        is_polymer = [n3 not in class_forms or class_forms[n3].is_polymer for n3 in real_name3s]
+        polymer_break = [False] * max(real_res_count - 1, 0)
         if real_res_count > 0:
-            is_nterm_flags[0] = True
-            is_cterm_flags[-1] = True
+            is_nterm_flags[0] = is_polymer[0]
+            is_cterm_flags[-1] = is_polymer[-1]
             for k in range(1, real_res_count):
-                if real_chain_ids[k] != real_chain_ids[k - 1]:
-                    is_nterm_flags[k] = True
-                    is_cterm_flags[k - 1] = True
+                polymer_break[k - 1] = not (is_polymer[k] and is_polymer[k - 1])
+                if real_chain_ids[k] != real_chain_ids[k - 1] or polymer_break[k - 1]:
+                    is_nterm_flags[k] = is_polymer[k]
+                    is_cterm_flags[k - 1] = is_polymer[k - 1]
+
+        k_of_r = {r: k for k, r in enumerate(real_r_inds)}
+
+        def _declared(key):
+            """Rows of this pose in a declared-bond table, as pairs of k."""
+            rows = cf.get(key)
+            if rows is None:
+                return []
+            rows = np.asarray(rows, dtype=np.int64).reshape(-1, 3)
+            return [(k_of_r[int(a)], k_of_r[int(b)]) for q, a, b in rows if q == p]
+
+        cyclic_p: List[Tuple[int, int]] = _declared("cyclic_bonds")
+        if find_additional_cyclic_closures:
+            starts = [k for k in range(real_res_count) if is_nterm_flags[k]]
+            for first, stop in zip(starts, starts[1:] + [real_res_count]):
+                last = stop - 1
+                mc_first = co.restypes_mainchain_atoms.get(real_name3s[first])
+                mc_last = co.restypes_mainchain_atoms.get(real_name3s[last])
+                if last == first or not mc_first or not mc_last:
+                    continue
+                # a declared closure takes precedence
+                if any(up == last or down == first for up, down in cyclic_p):
+                    continue
+                down = coords[p, real_r_inds[first], co.atom_index(real_name3s[first], mc_first[0])]
+                up = coords[p, real_r_inds[last], co.atom_index(real_name3s[last], mc_last[-1])]
+                # an unresolved atom gives nan, which fails the comparison
+                if np.linalg.norm(up - down) < cyclic_closure_cutoff:
+                    cyclic_p.append((last, first))
+        for last, first in cyclic_p:
+            is_nterm_flags[first] = False
+            is_cterm_flags[last] = False
+
+        # A gap inside a chain leaves the two residues unbonded but does
+        # not make them termini.
+        nc = cf.get("res_not_connected")
+        nc_p = (
+            np.asarray(nc, dtype=bool)[p][real_r_inds]
+            if nc is not None
+            else np.zeros((real_res_count, 2), dtype=bool)
+        )
+        for k, broken in enumerate(polymer_break):
+            if broken:
+                nc_p[k, 1] = nc_p[k + 1, 0] = True
 
         # -- Special-case variant selection: HIS tautomer, disulfide CYD.
         # Defaults to the name3's "default" base (CYS, HIS, ALA, ...).
         spcase_key_per_k: List[str] = ["default"] * real_res_count
 
         # HIS tautomer resolution -- mirrors upstream resolve_his_tautomerization.
-        his_co_names = (
-            co_atom_names_map.get("HIS", tuple()) if co_atom_names_map else tuple()
-        )
+        # A D-histidine is resolved as its L form is.
         for k in range(real_res_count):
-            if real_name3s[k] != "HIS":
+            forms = class_forms.get(real_name3s[k])
+            if forms is None or "HIS" not in forms.l_bases:
                 continue
             r = real_r_inds[k]
             spcase_key_per_k[k] = _resolve_his_spcase(
-                "HIS", his_co_names, atom_is_present[p, r], coords[p, r]
+                "HIS",
+                co_atom_names_map[real_name3s[k]],
+                atom_is_present[p, r],
+                coords[p, r],
             )
 
         # Disulfide resolution -- mirrors upstream find_disulfides.
-        cys_co_names = (
-            co_atom_names_map.get("CYS", tuple()) if co_atom_names_map else tuple()
-        )
         disulfide_flags, disulfide_pairs_p = _resolve_disulfide_pairs(
-            real_r_inds, real_name3s, cys_co_names, atom_is_present, coords, p
+            real_r_inds,
+            real_name3s,
+            sg_slots,
+            atom_is_present,
+            coords,
+            p,
+            declared=_declared("disulfides"),
+            find_additional=find_additional_disulfides,
         )
         for k, flag in enumerate(disulfide_flags):
             if flag:
                 spcase_key_per_k[k] = "cyd"
 
+        # -- Bonds to other residues that are neither polymer bonds nor
+        #    disulfides, as (residue, atom name, residue, atom name).
+        covalent_p = [
+            (k_of_r[int(ri)], str(ai), k_of_r[int(rj)], str(aj))
+            for ri, ai, rj, aj in (cf.get("covalent_bonds") or [()] * n_poses)[p]
+            if int(ri) in k_of_r and int(rj) in k_of_r
+        ]
+        # a bond between the SG atoms of two cysteines, L or D, is a disulfide
+        covalent_p = [
+            bond
+            for bond in covalent_p
+            if not (
+                bond[1] == bond[3] == "SG"
+                and real_name3s[bond[0]] in sg_slots
+                and real_name3s[bond[2]] in sg_slots
+            )
+        ]
+        conj_atoms_per_k: List[set] = [set() for _ in range(real_res_count)]
+        for ki, ai, kj, aj in covalent_p:
+            conj_atoms_per_k[ki].add(ai)
+            conj_atoms_per_k[kj].add(aj)
+        # -- Metals: each ion's geometry and the donors on its sites. A
+        #    disulfide cysteine cannot donate.
+        assignments: list = []
+        if any(class_forms[n3].is_metal for n3 in real_name3s if n3 in class_forms):
+            from jtmol.io.metal_detection import find_metal_geometries
+
+            rt_p = np.full(max_n_res, -1, dtype=np.int64)
+            rt_p[real_r_inds] = [co.restype_index(n3) for n3 in real_name3s]
+            excluded = np.zeros(max_n_res, dtype=bool)
+            excluded[[real_r_inds[k] for k, f in enumerate(disulfide_flags) if f]] = True
+            required: Dict[Tuple[int, int], set] = {}
+            rows = cf.get("metal_coordination")
+            for q, metal, donor, atom in (
+                np.asarray(rows, dtype=np.int64).reshape(-1, 4) if rows is not None else ()
+            ):
+                if q == p:
+                    required.setdefault((0, int(metal)), set()).add((int(donor), int(atom)))
+            metal_forms, assignments = find_metal_geometries(
+                co,
+                pbt.chem_db,
+                rt_p[None],
+                np.where(atom_is_present[p][..., None], coords[p], np.nan)[None],
+                excluded_donor_residues=excluded[None],
+                find_additional=find_additional_metal_coordination,
+                required_donors=required,
+            )
+            for (_, r), key in metal_forms.items():
+                spcase_key_per_k[k_of_r[r]] = key
+            patches.extend(donor_patches(co, pbt.chem_db, rt_p[None], assignments))
+
+        # -- Protonation follows the hydrogens present.
+        has_h = [False] * real_res_count
+        neutral_nterm = [False] * real_res_count
+        for k in range(real_res_count):
+            forms = class_forms.get(real_name3s[k])
+            if forms is None or forms.is_metal:
+                continue
+            present = atom_is_present[p, real_r_inds[k]]
+            spcase_key_per_k[k], has_h[k], complete = _form_from_hydrogens(
+                forms, spcase_key_per_k[k], present
+            )
+            # An amine keeping two hydrogens is a neutral amino terminus.
+            if is_nterm_flags[k] and forms.amine is not None and has_h[k] and complete:
+                on_amine = [h for h in forms.all_h if forms.parent.get(h) == forms.amine]
+                neutral_nterm[k] = int(present[on_amine].sum()) == 2
+        patches.extend(
+            _neutral_terminus_patches(
+                pbt.chem_db, {real_name3s[k] for k, f in enumerate(neutral_nterm) if f}
+            )
+        )
+
+        # -- A donor without hydrogens takes the first form whose atoms donate.
+        donor_atoms: Dict[int, List[int]] = {}
+        for _, got in assignments:
+            for r, atom in got.donor_atoms:
+                donor_atoms.setdefault(k_of_r[r], []).append(atom)
+        for k, atoms in donor_atoms.items():
+            donates = class_forms[real_name3s[k]].donates
+            if has_h[k] or set(atoms) <= donates.get(spcase_key_per_k[k], set()):
+                continue
+            options = sorted(
+                (v for v, can in donates.items() if set(atoms) <= can),
+                key=_FORM_RANK.__getitem__,
+            )
+            if options:
+                spcase_key_per_k[k] = options[0]
+
+        decided.append(
+            (
+                real_r_inds,
+                real_name3s,
+                is_nterm_flags,
+                is_cterm_flags,
+                k_of_r,
+                cyclic_p,
+                nc_p,
+                spcase_key_per_k,
+                disulfide_pairs_p,
+                assignments,
+                neutral_nterm,
+                donor_atoms,
+                covalent_p,
+                conj_atoms_per_k,
+            )
+        )
+
+    # The residue forms this input needs beyond the palette it was given.
+    if patches:
+        pbt = _with_patches(pbt, patches)
+        bt_name_index = _bt_name_index(pbt)
+        name3_to_bt = _bt_name3_index(pbt)
+        variant_lookup = _build_variant_lookup(pbt, bt_name_index)
+        name3_spcase_lookup = _build_name3_special_case_lookup(pbt)
+        n_atoms_per_bt = np.asarray(pbt.n_atoms, dtype=np.int32)
+        canon_map_cache.clear()
+
+    for p in range(n_poses):
+        (
+            real_r_inds,
+            real_name3s,
+            is_nterm_flags,
+            is_cterm_flags,
+            k_of_r,
+            cyclic_p,
+            nc_p,
+            spcase_key_per_k,
+            disulfide_pairs_p,
+            assignments,
+            neutral_nterm,
+            donor_atoms,
+            covalent_p,
+            conj_atoms_per_k,
+        ) = decided[p]
+        real_res_count = len(real_r_inds)
+
         # -- Pick block-type index per real residue (variant-aware).
         bt_inds_p: List[int] = []
+        uncoordinated: set = set()
         for k in range(real_res_count):
             n3 = real_name3s[k]
             # Resolve base name (HIS / HIS_D / HIS_POS / CYS / CYD / ...).
             spcase_entry = name3_spcase_lookup.get(n3, {})
-            base_name = spcase_entry.get(
-                spcase_key_per_k[k], spcase_entry.get("default", n3)
-            )
+            base_name = spcase_entry.get(spcase_key_per_k[k], spcase_entry.get("default", n3))
             variant_dict = variant_lookup.get(base_name, {})
+            if conj_atoms_per_k[k]:
+                chosen = _variant_bt_for_attachments(
+                    pbt,
+                    variant_dict,
+                    conj_atoms_per_k[k],
+                    is_nterm_flags[k],
+                    is_cterm_flags[k],
+                )
+                if chosen is None:
+                    raise ValueError(
+                        f"no form of {base_name} has connections at {sorted(conj_atoms_per_k[k])}"
+                    )
+                bt_inds_p.append(int(chosen))
+                continue
+            p_ind = co.restypes_atom_index_mapping.get(n3, {}).get("P")
             chosen = _variant_bt_for_terminus(
-                variant_dict, is_nterm_flags[k], is_cterm_flags[k]
+                variant_dict,
+                is_nterm_flags[k],
+                is_cterm_flags[k],
+                has_phosphate=p_ind is not None and bool(atom_is_present[p, real_r_inds[k], p_ind]),
             )
             if chosen is None:
                 # Fall back to the base (mid-chain) variant of this base_name.
@@ -909,166 +1167,128 @@ def pose_stack_from_canonical_form(
             if chosen is None:
                 # Last-resort fallback: the default base for this name3.
                 chosen = name3_to_bt[n3]
+            if neutral_nterm[k] or k in donor_atoms:
+                tags = set(pbt.active_block_types[chosen].name.split(":")[1:])
+                if neutral_nterm[k]:
+                    tags = tags - {"nterm"} | {_NEUTRAL_TERMINUS}
+                n_metals: Dict[int, int] = {}
+                for atom in donor_atoms.get(k, ()):
+                    n_metals[atom] = n_metals.get(atom, 0) + 1
+                for atom, n in n_metals.items():
+                    name = co.restypes_ordered_atom_names[n3][atom]
+                    tags.add(f"metal_{name}" if n == 1 else f"metal{n}_{name}")
+                form = next(
+                    (
+                        i
+                        for key, i in variant_dict.items()
+                        if set(filter(None, key.split(":"))) == tags
+                    ),
+                    None,
+                )
+                if form is None and k in donor_atoms:
+                    # The protonation state the input gives wins: a neutral
+                    # TYR has no donor form, so its metal bond is dropped.
+                    logger.warning(
+                        "pose %d: %s %d cannot coordinate a metal in its given "
+                        "protonation state; left uncoordinated",
+                        p,
+                        pbt.active_block_types[chosen].name,
+                        k,
+                    )
+                    uncoordinated.add(k)
+                elif form is not None:
+                    chosen = form
             bt_inds_p.append(int(chosen))
 
-        # -- Pack atoms for real residues into a flat [sum(n_atoms), 3]
-        #    array. Use ``variant_to_canonical`` mapping so variant
-        #    atom order is honoured, and fill missing atoms from the
-        #    variant's ideal coords aligned onto the available backbone.
+        # -- Join each donor to the site of its metal that it fills.
+        from jtmol.database.chemical import site_connections
+        from jtmol.io.metal_detection import metal_connection_rows, place_site_virtuals
+
+        metal_conns_p: List[Tuple[int, int, int, int]] = []
+        filled: set = set()
+        for _, metal_r, site, donor_r, atom in metal_connection_rows(assignments):
+            k_m, k_d = k_of_r[metal_r], k_of_r[donor_r]
+            if k_d in uncoordinated:
+                continue
+            metal_bt = pbt.active_block_types[bt_inds_p[k_m]]
+            donor_bt = pbt.active_block_types[bt_inds_p[k_d]]
+            name = co.restypes_ordered_atom_names[real_name3s[k_d]][atom]
+            sites = site_connections(metal_bt)
+            if site >= len(sites):
+                logger.warning(
+                    "%s has %d sites; %s %s left uncoordinated",
+                    metal_bt.name,
+                    len(sites),
+                    donor_bt.name,
+                    name,
+                )
+                continue
+            # an atom bridging several metals has a connection for each
+            donor_conn = next(
+                i
+                for i, c in enumerate(donor_bt.connections)
+                if c.atom == name and not c.kinematic and (k_d, i) not in filled
+            )
+            filled.add((k_d, donor_conn))
+            metal_conns_p.append((k_m, metal_bt.connection_to_cidx[sites[site]], k_d, donor_conn))
+        metal_conns_per_pose.append(metal_conns_p)
+
+        # -- Lay each residue's atoms out in its block type's order. Atoms
+        #    the input lacks stay at zero until the pose exists, when they
+        #    are built from the atoms bonded to them.
         n_atoms_this_pose = int(sum(n_atoms_per_bt[bi] for bi in bt_inds_p))
         coords_flat = np.zeros((n_atoms_this_pose, 3), dtype=np.float32)
-
-        # Collect non-leaf-missing errors so we can raise once with the
-        # full list (matches upstream's build_missing_leaf_atoms error
-        # formatting).
-        nonleaf_err_msgs: List[str] = []
-
-        # Cache of leaf-atom masks keyed by block-type index.
-        leaf_mask_cache: Dict[int, np.ndarray] = {}
-
-        def _leaf_mask_for_bt(bt_ind: int) -> np.ndarray:
-            cached = leaf_mask_cache.get(bt_ind)
-            if cached is not None:
-                return cached
-            bt = pbt.active_block_types[bt_ind]
-            mask = _is_leaf_atom_for_bt(bt)
-            leaf_mask_cache[bt_ind] = mask
-            return mask
-
-        # First pass: collect each block's variant-mapped atoms + present
-        # mask, **without** filling missing atoms yet. We need every
-        # block's atoms placed (or absent) before we can resolve
-        # cross-block ``down`` / ``up`` references during icoor build.
-        block_var_coords: List[np.ndarray] = []
-        block_var_present: List[np.ndarray] = []
-        block_atom_name_to_idx: List[Dict[str, int]] = []
+        source_flat = np.full((n_atoms_this_pose, 2), -1, dtype=np.int64)
+        occupancy_p: List[np.ndarray] = []
+        b_factor_p: List[np.ndarray] = []
+        idx_ptr = 0
+        block_start: List[int] = []
         for k in range(real_res_count):
             r = real_r_inds[k]
             bt_ind = bt_inds_p[k]
             n_bt_atoms = int(n_atoms_per_bt[bt_ind])
-            bt = pbt.active_block_types[bt_ind]
-            bt_name_str = str(getattr(bt, "name", ""))
-
-            var_to_can = _map_for_bt(bt_ind)  # variant_slot -> canonical_slot
-            var_present = np.zeros(n_bt_atoms, dtype=bool)
-            var_coords = np.zeros((n_bt_atoms, 3), dtype=np.float32)
-            for j in range(n_bt_atoms):
-                can_a = int(var_to_can[j]) if j < len(var_to_can) else -1
-                if can_a < 0 or can_a >= max_n_can_atoms:
-                    continue
-                if atom_is_present[p, r, can_a]:
-                    var_present[j] = True
-                    var_coords[j, 0] = coords[p, r, can_a, 0]
-                    var_coords[j, 1] = coords[p, r, can_a, 1]
-                    var_coords[j, 2] = coords[p, r, can_a, 2]
-
-            # Validate that all non-leaf atoms are present.
-            leaf_mask = _leaf_mask_for_bt(bt_ind)[:n_bt_atoms]
-            missing_mask = ~var_present
-            nonleaf_missing = np.logical_and(missing_mask, ~leaf_mask)
-            if np.any(nonleaf_missing):
-                bt_atoms = list(bt.atoms)
-                for j in np.where(nonleaf_missing)[0]:
-                    at_name = bt_atoms[j].name if j < len(bt_atoms) else f"atom_{j}"
-                    nonleaf_err_msgs.append(
-                        f"Error: missing non-leaf atom {at_name} on residue {k} "
-                        f"{bt_name_str} on pose {p} real res? True"
-                    )
-
-            block_var_coords.append(var_coords)
-            block_var_present.append(var_present)
-            block_atom_name_to_idx.append(
-                {a.name: i for i, a in enumerate(bt.atoms)}
-            )
-
-        # Second pass: fill missing atoms with cross-block-aware icoor
-        # resolution, then pack into the flat output.
-        idx_ptr = 0
-        for k in range(real_res_count):
-            bt_ind = bt_inds_p[k]
-            n_bt_atoms = int(n_atoms_per_bt[bt_ind])
-            bt = pbt.active_block_types[bt_ind]
-
-            var_coords = block_var_coords[k]
-            var_present = block_var_present[k]
-
-            # If any variant atoms are missing (most often H1/H2/H3 or
-            # OXT) fill them in. Primary path: icoor-tree build (mirrors
-            # upstream's ``gen_pose_leaf_atoms``); fallback: Kabsch-align
-            # the ideal coords onto the present frame.
-            if not var_present.all():
-                # Resolve cross-block connection-atom xyzs for this block.
-                # ``down`` -> previous residue's "up" connection atom
-                # (typically C of the prev residue for amino acids).
-                # ``up``   -> next residue's "down" connection atom
-                # (typically N of the next residue).
-                conn_atom_xyz: Dict[str, np.ndarray] = {}
-                # ``down`` connection: previous-residue's "up" atom.
-                # Only valid when (k > 0) AND not an n-terminal break
-                # (i.e. is_nterm_flags[k] is False because we set it on
-                # chain breaks too).
-                if k > 0 and not is_nterm_flags[k]:
-                    prev_bt = pbt.active_block_types[bt_inds_p[k - 1]]
-                    up_conn = None
-                    for c in getattr(prev_bt, "connections", ()) or ():
-                        if getattr(c, "name", None) == "up":
-                            up_conn = c
-                            break
-                    if up_conn is not None:
-                        prev_at_name = getattr(up_conn, "atom", None)
-                        prev_atom_to_idx = block_atom_name_to_idx[k - 1]
-                        if prev_at_name in prev_atom_to_idx:
-                            prev_idx = prev_atom_to_idx[prev_at_name]
-                            if block_var_present[k - 1][prev_idx]:
-                                conn_atom_xyz["down"] = block_var_coords[
-                                    k - 1
-                                ][prev_idx]
-                if k < real_res_count - 1 and not is_cterm_flags[k]:
-                    next_bt = pbt.active_block_types[bt_inds_p[k + 1]]
-                    down_conn = None
-                    for c in getattr(next_bt, "connections", ()) or ():
-                        if getattr(c, "name", None) == "down":
-                            down_conn = c
-                            break
-                    if down_conn is not None:
-                        next_at_name = getattr(down_conn, "atom", None)
-                        next_atom_to_idx = block_atom_name_to_idx[k + 1]
-                        if next_at_name in next_atom_to_idx:
-                            next_idx = next_atom_to_idx[next_at_name]
-                            if block_var_present[k + 1][next_idx]:
-                                conn_atom_xyz["up"] = block_var_coords[k + 1][
-                                    next_idx
-                                ]
-
-                # First try icoor-based build (matches upstream exactly).
-                var_coords, newly_filled = _fill_missing_from_icoors(
-                    bt, var_coords, var_present, conn_atom_xyz=conn_atom_xyz
-                )
-                var_present = var_present | newly_filled
-                # Any residual missing atoms fall back to Kabsch-align.
-                if not var_present.all() and var_present.sum() >= 3:
-                    ideal = _ideal_for_bt(bt_ind)
-                    if ideal.shape[0] >= n_bt_atoms:
-                        var_coords = _fill_missing_from_ideal(
-                            ideal[:n_bt_atoms], var_coords, var_present
-                        )
-
-                # Keep our cached entries in sync so a later block
-                # querying ``conn_atom_xyz["down"]`` against this block's
-                # "up" connection atom sees the filled value (rarely
-                # matters because heavy ``up`` atoms are always present,
-                # but defensive).
-                block_var_coords[k] = var_coords
-                block_var_present[k] = var_present
-
-            coords_flat[idx_ptr : idx_ptr + n_bt_atoms] = var_coords
+            block_start.append(idx_ptr)
+            can = np.asarray(_map_for_bt(bt_ind)[:n_bt_atoms], dtype=np.int64)
+            in_range = (can >= 0) & (can < max_n_can_atoms)
+            var_present = in_range & atom_is_present[p, r, np.where(in_range, can, 0)]
+            block = slice(idx_ptr, idx_ptr + n_bt_atoms)
+            coords_flat[block][var_present] = coords[p, r, can[var_present]]
+            source_flat[block][var_present, 0] = r
+            source_flat[block][var_present, 1] = can[var_present]
             idx_ptr += n_bt_atoms
 
-        if nonleaf_err_msgs:
-            raise ValueError("\n".join(nonleaf_err_msgs))
+            # An atom the input lacks takes the first default when the input
+            # gives the field at all, as upstream does; else the second.
+            for name, default, unset, out in (
+                ("atom_occupancy", 1.0, DEFAULT_ATOM_OCCUPANCY, occupancy_p),
+                ("atom_b_factor", 0.0, DEFAULT_ATOM_B_FACTOR, b_factor_p),
+            ):
+                vals = np.full(
+                    n_bt_atoms,
+                    default if cf.get(name) is not None else unset,
+                    dtype=np.float32,
+                )
+                if cf.get(name) is not None:
+                    src = np.asarray(cf[name])[p, r]
+                    vals[var_present] = src[can[var_present]]
+                out.append(vals)
+
+        # A free ion's site virtuals have no bonded atoms to be built from;
+        # they follow the fitted geometry.
+        placed_flat = np.zeros(n_atoms_this_pose, dtype=bool)
+        for (_, metal_r), got in assignments:
+            k = k_of_r[metal_r]
+            bt = pbt.active_block_types[bt_inds_p[k]]
+            block = slice(block_start[k], block_start[k] + len(bt.atoms))
+            was_missing = source_flat[block, 0] < 0
+            still_missing = was_missing.copy()
+            place_site_virtuals(bt, coords_flat[block], still_missing, got)
+            placed_flat[block] = was_missing & ~still_missing
 
         block_type_inds_per_pose.append(np.asarray(bt_inds_p, dtype=np.int32))
         coords_per_pose.append(coords_flat)
+        source_per_pose.append(source_flat)
+        placed_per_pose.append(placed_flat)
 
         # Chain / resnum rows: derive from cf preferentially, else kwargs,
         # else synthesise.
@@ -1087,8 +1307,9 @@ def pose_stack_from_canonical_form(
             chain_row = _default_chain_row(p, real_res_count)
         chain_per_pose.append(chain_row)
 
-        if "res_num" in cf and cf["res_num"] is not None:
-            rn_raw = np.asarray(cf["res_num"])
+        res_labels = cf.get("res_labels", cf.get("res_num"))
+        if res_labels is not None:
+            rn_raw = np.asarray(res_labels)
             if rn_raw.ndim == 1:
                 rn_raw = rn_raw[None, :]
             resnum_row = [int(rn_raw[p, ri]) for ri in real_r_inds]
@@ -1101,21 +1322,48 @@ def pose_stack_from_canonical_form(
             resnum_row = _default_resnum_row(p, real_res_count)
         resnum_per_pose.append(resnum_row)
 
-        res_name_per_pose.append(list(real_name3s))
         disulfide_pairs_per_pose.append(disulfide_pairs_p)
+        covalent_per_pose.append(covalent_p)
+        not_connected_per_pose.append(nc_p)
+        cyclic_per_pose.append(cyclic_p)
+        ins_raw = cf.get("residue_insertion_codes", cf.get("res_ins_codes"))
+        ins_codes_per_pose.append(
+            [str(np.asarray(ins_raw, dtype=object)[p, ri]) for ri in real_r_inds]
+            if ins_raw is not None
+            else [""] * real_res_count
+        )
+        occupancy_per_pose.append(np.concatenate(occupancy_p or [np.zeros(0)]))
+        b_factor_per_pose.append(np.concatenate(b_factor_p or [np.zeros(0)]))
 
     # ------------------------------------------------------------------
     # Delegate to PoseStackBuilder.from_block_types_and_coords
     # ------------------------------------------------------------------
-    return PoseStackBuilder.from_block_types_and_coords(
+    pose_stack = PoseStackBuilder.from_block_types_and_coords(
         pbt=pbt,
         block_type_inds_per_pose=block_type_inds_per_pose,
         coords_per_pose=coords_per_pose,
         chain_id_per_pose=chain_per_pose,
         res_num_per_pose=resnum_per_pose,
-        res_name_per_pose=res_name_per_pose,
         disulfide_pairs_per_pose=disulfide_pairs_per_pose,
+        res_not_connected_per_pose=not_connected_per_pose,
+        cyclic_closures_per_pose=cyclic_per_pose,
+        covalent_bonds_per_pose=covalent_per_pose,
+        extra_connections_per_pose=metal_conns_per_pose,
     )
+    info = pose_stack.pdb_info
+    for p in range(n_poses):
+        info.residue_insertion_codes[p, : len(ins_codes_per_pose[p])] = ins_codes_per_pose[p]
+        n_atoms_p = len(occupancy_per_pose[p])
+        info.atom_occupancy[p, :n_atoms_p] = occupancy_per_pose[p]
+        info.atom_b_factor[p, :n_atoms_p] = b_factor_per_pose[p]
+
+    max_n_atoms = int(pose_stack.coords.shape[1])
+    source = np.full((n_poses, max_n_atoms, 2), -1, dtype=np.int64)
+    missing = np.zeros((n_poses, max_n_atoms), dtype=bool)
+    for p, src in enumerate(source_per_pose):
+        source[p, : len(src)] = src
+        missing[p, : len(src)] = (src[:, 0] < 0) & ~placed_per_pose[p]
+    return pose_stack, missing, source
 
 
 __all__ = ["pose_stack_from_canonical_form"]

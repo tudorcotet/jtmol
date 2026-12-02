@@ -1,10 +1,9 @@
 # Architecture
 
-`jtmol` is the pure-JAX port of upstream [tmol](https://github.com/uw-ipd/tmol).
-PyTorch and the custom C++/CUDA kernels are replaced with `jit`,
-`vmap`, `lax.scan`, and `jax.grad`. There are no C/C++ extensions and
-no hand-written backward kernels; gradients come from `jax.grad` on
-the forward.
+jtmol is a JAX port of [tmol](https://github.com/RosettaCommons/tmol). It
+replaces PyTorch and the C++/CUDA kernels with `jit`, `vmap`, `lax.scan` and
+`jax.grad`, so the package has no compiled extensions and gradients come from
+differentiating the forward pass.
 
 ## Package layout
 
@@ -13,29 +12,33 @@ jtmol/
   types/        pytree helpers (@pytree_dataclass over attrs classes)
   database/     ChemicalDatabase + ScoringDatabase YAML loaders
   chemical/     RefinedResidueType, ideal_coords, all_bonds, patched_chemdb
-  pose/         Pose, PoseStack, PackedBlockTypes, PoseStackBuilder
+  pose/         PoseStack, PackedBlockTypes, PoseStackBuilder
   kinematics/   KinForest / KinDOF, forward_kin / inverse_kin, FoldForest
-  score/        beta_nov2016_cart energy terms
-  io/           PDB parsing and writing
-  optimization/ L-BFGS minimizer + strong-Wolfe line search
-  pack/         Metropolis-MC rotamer packer
+  score/        beta_nov2016_cart energy terms and ScoreFunction
+  nonbonded/    pair terms on a Verlet neighbour list (the fast path)
+  io/           structure files, AtomArray conversion, pose construction
+  ligand/       ligand params from .tmol, MOL2 or SMILES
+  optimization/ L-BFGS with an Armijo line search, one history per pose
+  pack/         Rotamer packer and sequence design
   relax/        FastRelax protocol
+  analysis/     Hessians, normal modes, gradient-norm quality score
 ```
 
 ### `jtmol.types`
 
 `@pytree_dataclass` wraps an `attrs.define` class and registers it with
-`jax.tree_util`. Array fields are children (leaves); everything else is
-static aux. This is the one mechanism that lets every container below
-flow transparently through `jit`, `vmap`, `grad`, and `lax.scan`.
+`jax.tree_util`. Array fields are children (leaves). Everything else is static
+aux. Every container below passes through `jit`, `vmap`, `grad` and `lax.scan`
+because of this one mechanism.
 
 ### `jtmol.database`
 
-`ParameterDatabase = (ChemicalDatabase, PatchedChemicalDatabase,
-ScoringDatabase)`, loaded from the YAML tree in `database/default/`
-(verbatim from upstream). `get_default()` memoises the parse.
-`ScoringDatabase` bundles per-term YAMLs (LJLK, hbond, elec, lk_ball,
-dunbrack, rama, cartbonded, disulfide, ref).
+`ParameterDatabase` holds a `ScoringDatabase` and a patched
+`ChemicalDatabase`, loaded from upstream's YAML tree in
+`database/default/`. `get_default()` caches the parse. `ScoringDatabase`
+bundles the parameters of each term (LJLK, hbond, elec, dunbrack, rama,
+omega, cartbonded, genbonded, disulfide, na_torsion, metal_coordination,
+ref).
 
 ### `jtmol.chemical`
 
@@ -54,29 +57,36 @@ residue-type palette into block-indexed arrays and is itself a pytree.
 ### `jtmol.kinematics`
 
 `KinForest` and `KinDOF` are pytrees. `forward_kin` composes per-atom
-4x4 homogeneous transforms down the tree with `lax.fori_loop`; the
-forest's `parent[i] < i` invariant makes a single linear pass
-sufficient. `inverse_kin` is `vmap`-parallel across atoms. Gradients
-flow via `jax.grad`; no Abe-Go adjoints.
+4x4 homogeneous transforms down the tree one depth generation at a time,
+with `lax.scan` over the generations and `vmap` within one. `inverse_kin`
+is `vmap`-parallel across atoms. Gradients come from `jax.grad`.
 
 ### `jtmol.score`
 
 `ScoreFunction` holds weights and lazily imports terms. Each term
 implements `setup_for_pose_stack` and `__call__`. Subpackages: `ljlk`,
 `elec`, `hbond`, `lk_ball`, `dunbrack`, `backbone_torsion` (rama +
-omega), `cartbonded`, `disulfide`, `ref`, `constraint`.
-`beta2016_score_function()` reproduces the 21-channel weighting from
-upstream `_non_memoized_beta2016`.
+omega), `cartbonded`, `genbonded`, `disulfide`, `ref`, `na_torsion`, `metal`,
+`constraint`. `beta2016_score_function()` reads the 25 weights of upstream's
+`beta2016.sfxn` at tmol v1.0.0. `gen_bond_length` and `gen_bond_angle` are
+jtmol's own channels and have no weight there. `scoring_module.py` renders
+whole-pose and block-pair scoring modules. Each term's block-pair rule is in
+the `block_pairs.py` next to it.
+
+### `jtmol.nonbonded`
+
+`ScoreFunction` evaluates pair terms over all N² atom pairs. This package
+evaluates the same nine pair channels on a Verlet list with a skin, for one
+topology with many conformations (`setup_s2`). `jtmol.fast_scorer` combines
+it with the remaining channels into one compiled function.
+`jtmol.batch_scorer` lays the lists of many different structures end to
+end, as the lists of one large set of atoms, and scores them in one compiled
+call. On an accelerator, compiled calls also build their lists
+(`device_setup.py`).
 
 ### `jtmol.io`, `optimization`, `pack`, `relax`
 
-PDB read/write (biotite + direct parser fallback); L-BFGS with
-strong-Wolfe line search; Metropolis-MC rotamer packer; FastRelax
-ramped `fa_rep` schedule wrapping pack + min.
-
-## Why every container is a pytree
-
-PoseStack, PackedBlockTypes, KinForest, KinDOF, and all per-term state
-bundles are registered pytrees. This is the single structural
-commitment that makes `jit`/`vmap`/`grad`/`scan` compose over the
-whole stack without bespoke tracing logic.
+Structure files in and out through biotite AtomArrays. L-BFGS with an
+Armijo line search and a separate history per pose. Rotamer packer with
+sequence design. FastRelax on the MonomerRelax2019 schedule wrapping pack +
+min.

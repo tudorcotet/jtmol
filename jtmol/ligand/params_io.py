@@ -1,12 +1,11 @@
 """Extend a :class:`ChemicalDatabase` with ligand restypes from YAML.
 
-Upstream tmol's ``tmol.ligand.params_io`` handles reading and writing
-Rosetta-style ``.params`` files. jtmol's scaffold only needs the *read*
-path for the ``*.xtal-lig.mmff94.tmol`` YAML format that already lives
-in the upstream test data, so this module just glues
-:func:`jtmol.ligand.params_file.load_ligand_params_file` onto the
-default jtmol :class:`ChemicalDatabase` to produce an extended
-database the rest of the pipeline can consume.
+Upstream tmol's ``tmol.ligand.params_io`` reads and writes
+Rosetta-style ``.params`` files. This module covers the *read* path for
+the ``*.xtal-lig.mmff94.tmol`` YAML format of the upstream test data: it
+applies :func:`jtmol.ligand.params_file.load_ligand_params_file` to the
+default jtmol :class:`ChemicalDatabase` and returns the extended
+database.
 
 Pure Python. No torch, JAX, or RDKit.
 """
@@ -15,11 +14,10 @@ from __future__ import annotations
 
 import logging
 from pathlib import Path
-from typing import Iterable, Optional, Sequence, Tuple
+from typing import Optional, Sequence, Tuple
 
-import attr
 
-from jtmol.database.chemical import AtomType, ChemicalDatabase, RawResidueType
+from jtmol.database.chemical import AtomType, ChemicalDatabase
 from jtmol.ligand.params_file import LigandParamsFile, load_ligand_params_file
 
 logger = logging.getLogger(__name__)
@@ -27,15 +25,23 @@ logger = logging.getLogger(__name__)
 
 # Element lookup used to seed missing atom_types from a YAML params
 # file. Keys are the atom_type-name *prefix* up to the first lowercase
-# letter / digit; values are the element symbol. This is a fallback so
-# the scaffold doesn't hard-fail when a new atom_type isn't already in
-# the default chem-db; for production-grade ligand support the proper
-# AtomType definition (with is_donor/is_acceptor/hybridization) must
-# live in ``chemical.yaml`` (or be added via an explicit extension).
+# letter / digit; values are the element symbol. This is the fallback for
+# an atom_type that is not in the default chem-db. An AtomType seeded this
+# way has its element only; the donor / acceptor / hybridization fields
+# come from a definition in ``chemical.yaml`` (or an explicit extension).
 _FALLBACK_ATOM_TYPE_ELEMENT = {
-    "C": "C", "N": "N", "O": "O", "H": "H",
-    "S": "S", "P": "P", "F": "F", "Cl": "Cl",
-    "Br": "Br", "I": "I", "Na": "Na", "K": "K",
+    "C": "C",
+    "N": "N",
+    "O": "O",
+    "H": "H",
+    "S": "S",
+    "P": "P",
+    "F": "F",
+    "Cl": "Cl",
+    "Br": "Br",
+    "I": "I",
+    "Na": "Na",
+    "K": "K",
 }
 
 
@@ -113,7 +119,8 @@ def extend_db_from_yaml(
                     )
                 logger.warning(
                     "Atom type %r in %s has no element guess; defaulting to 'C'.",
-                    at_name, lp.source_path,
+                    at_name,
+                    lp.source_path,
                 )
                 element = "C"
             new = AtomType(name=at_name, element=element)
@@ -123,8 +130,9 @@ def extend_db_from_yaml(
         for res in lp.residues:
             if res.name in existing_residues:
                 logger.warning(
-                    "Residue %r already in chem-db; keeping the existing "
-                    "definition (from %s).", res.name, lp.source_path,
+                    "Residue %r already in chem-db; keeping the existing definition (from %s).",
+                    res.name,
+                    lp.source_path,
                 )
                 continue
             new_residues.append(res)
@@ -139,22 +147,4 @@ def extend_db_from_yaml(
     return extended, parsed
 
 
-def validate_smiles(smiles: str, expected_heavy_atom_count: int) -> bool:
-    """Cross-check a SMILES string against an expected heavy-atom count.
-
-    Uses the vendored pysmiles parser (no RDKit). Returns ``True`` if
-    the parsed graph has exactly ``expected_heavy_atom_count`` non-
-    hydrogen atoms. Used by callers that ship both a SMILES and a YAML
-    params file and want to sanity-check the two agree.
-    """
-    from jtmol.extern.pysmiles import read_smiles
-
-    graph = read_smiles(smiles, explicit_hydrogen=False)
-    heavy = sum(
-        1 for _, d in graph.nodes(data=True)
-        if d.get("element", "").upper() != "H"
-    )
-    return heavy == expected_heavy_atom_count
-
-
-__all__ = ["extend_db_from_yaml", "validate_smiles"]
+__all__ = ["extend_db_from_yaml"]

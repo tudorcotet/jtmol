@@ -11,23 +11,23 @@ returns four per-pose score channels:
     ScoreType.lk_bridge        -> [n_poses]
     ScoreType.lk_bridge_uncpl  -> [n_poses]
 
-What is exact in this port
---------------------------
+Correspondence with upstream
+----------------------------
 
 * :func:`~jtmol.score.lk_ball.potentials.lk_fraction` and
-  :func:`~jtmol.score.lk_ball.potentials.lk_bridge_fraction` —
+  :func:`~jtmol.score.lk_ball.potentials.lk_bridge_fraction` -
   direct ports of the ``lk_fraction`` / ``lk_bridge_fraction``
   templates in ``tmol/score/lk_ball/potentials/lk_ball.hh``. Water
   slots are masked via ``logsumexp(..., b=mask)`` so NaN-padded slots
   contribute zero (upstream: ``if (!std::isnan(d2_delta)) ...``).
-* :func:`~jtmol.score.lk_ball.potentials.f_desolv` — the LK
+* :func:`~jtmol.score.lk_ball.potentials.f_desolv` - the LK
   gaussian from ``lk_isotropic.hh``.
 * :func:`~jtmol.score.lk_ball.potentials.lk_isotropic_pair_simplified`
-  — piecewise ramp with the **cubic-Hermite** close / far
+  - piecewise ramp with the **cubic-Hermite** close / far
   transitions from ``common/cubic_hermite_polynomial.hh``.
-* :func:`~jtmol.score.lk_ball.potentials.lj_sigma` — the
+* :func:`~jtmol.score.lk_ball.potentials.lj_sigma` - the
   donor/acceptor/hydroxyl/polar-H sigma selector from ``common.hh``.
-* :func:`~jtmol.score.lk_ball.potentials.lk_ball_pair` — the
+* :func:`~jtmol.score.lk_ball.potentials.lk_ball_pair` - the
   ``lk_ball_score::V`` combiner, returning all four channels, with
   the ``cp_separation <= 3`` hard gate on ``lk_bridge_uncpl``
   applied via the pose-level :class:`LKBallTermState.bonded_path_length`.
@@ -43,22 +43,6 @@ What is exact in this port
   threading ``pose_stack.inter_block_bondsep`` so peptide-bonded
   cross-residue pairs (e.g. ``O(N) ↔ H(N+1)``) get the correct
   ``bpl=3`` weight (zeroed out).
-
-Parity-preserving fallback
---------------------------
-
-When the palette-level "which atoms are polar / which atoms are heavy
-occluders / who is the acceptor base" metadata is not yet wired up in
-the JAX port (e.g. early in the packed_block_types plumbing), the term
-falls back to returning zeros for all four channels. The
-:meth:`LKBallEnergyTerm.setup_for_pose_stack` method decides this per
-pose stack and stores the result on the term state.  This keeps the
-output shape-correct (``{score_type: [n_poses]}``) and lets upstream
-scoring pipelines exercise every term without crashing.
-
-The default is ``mode="auto"`` — the full path runs whenever the palette
-metadata is available. The fallback can still be forced via
-``term = LKBallEnergyTerm(..., mode="fallback")`` for testing.
 """
 
 from __future__ import annotations
@@ -69,14 +53,15 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
-from jtmol.score.common.count_pair import pairwise_bonded_path_length
+from jtmol.score.common.count_pair import get_pose_atom_index, pairwise_bonded_path_length
+from jtmol.score.common.palette import kept_on
 from jtmol.score.common.neighbor_list import (
-    _take_2d,
-    _take_3d,
     build_cell_list,
     gather_pair_matrix,
 )
 from jtmol.score.energy_term import EnergyTerm
+from jtmol.score.hbond.params import _pick_intra_block_acceptor_bases
+from jtmol.score.ljlk.ljlk_energy_term import ljlk_parameters
 from jtmol.score.lk_ball.potentials import (
     HYBRIDIZATION_NONE,
     HYBRIDIZATION_RING,
@@ -88,7 +73,7 @@ from jtmol.score.lk_ball.potentials import (
     place_waters_for_polar_atom,
 )
 from jtmol.score.score_types import ScoreType
-from jtmol.types import pytree_dataclass
+from jtmol.types import as_jnp, pytree_dataclass
 
 _HYB_NAME_TO_INT = {
     None: HYBRIDIZATION_NONE,
@@ -103,19 +88,19 @@ _HYB_NAME_TO_INT = {
 # --------------------------------------------------------------------------- #
 
 
-from functools import partial as _partial
-
-
-@_partial(jax.jit, static_argnames=("max_n_atoms_per_pose",))
-def _lkball_pose_palette_jit(
-    block_type_ind: jax.Array,  # [P, B] int32
+def _lkball_pose_palette(
+    xp,
     block_coord_offset: jax.Array,  # [P, B] int32
-    n_atoms_per_type: jax.Array,  # [T] int32
+    block_for_atom: jax.Array,  # [P, N]
+    local_for_atom: jax.Array,  # [P, N]
+    atom_is_real: jax.Array,  # [P, N]
+    bti_of_atom: jax.Array,  # [P, N]
     lj_radius_table: jax.Array,
     lk_dgfree_table: jax.Array,
     lk_lambda_table: jax.Array,
     lk_volume_table: jax.Array,
     is_donor_table: jax.Array,
+    is_polar_donor_table: jax.Array,
     is_acc_table: jax.Array,
     is_hxl_table: jax.Array,
     is_ph_table: jax.Array,
@@ -124,37 +109,23 @@ def _lkball_pose_palette_jit(
     B0_local_table: jax.Array,
     acc_hyb_table: jax.Array,
     H_local_table: jax.Array,
-    max_n_atoms_per_pose: int,
+    is_carbon_lk_table: jax.Array,
 ) -> Tuple[jax.Array, ...]:
-    """Fused LK-ball palette gather — one jit trace replaces ~10 separate
-    scatter calls.
-
-    Every per-BT palette table that LK-ball needs is gathered into the
-    pose-atom layout inside a single jit-compiled graph. On 1UBQ-class
-    poses this takes ~100us after the trace is cached, down from ~3 ms
-    for the per-call approach.
+    """Every LK-ball palette table in the pose-atom layout, in the array
+    library ``xp``: numpy in a setup on the host, which compiles nothing for
+    the size of the pose, ``jax.numpy`` inside a compiled setup. The indices
+    are those of ``get_pose_atom_index``.
     """
-    from jtmol.score.common.count_pair import pose_atom_block_index
-
-    block_for_atom, local_for_atom, atom_is_real = pose_atom_block_index(
-        block_type_ind,
-        block_coord_offset,
-        n_atoms_per_type,
-        max_n_atoms_per_pose,
-    )
-    P = block_type_ind.shape[0]
-    safe_bti = jnp.where(block_type_ind >= 0, block_type_ind, 0)
-    P_ar = jnp.arange(P)[:, None]
-    bti_of_atom = safe_bti[P_ar, block_for_atom]  # [P, N]
+    P_ar = xp.arange(block_coord_offset.shape[0])[:, None]
     block_offset = block_coord_offset[P_ar, block_for_atom]  # [P, N]
 
     # Simple per-atom scatters. Masking padding to 0 / False preserves
     # the semantics of ``scatter_per_atom(..., default=0)``.
     def _s_f(table):
-        return jnp.where(atom_is_real, table[bti_of_atom, local_for_atom], 0.0)
+        return xp.where(atom_is_real, table[bti_of_atom, local_for_atom], xp.zeros((), table.dtype))
 
     def _s_b(table):
-        return jnp.where(atom_is_real, table[bti_of_atom, local_for_atom], False)
+        return xp.where(atom_is_real, table[bti_of_atom, local_for_atom], False)
 
     lj_radius = _s_f(lj_radius_table)
     lk_dgfree = _s_f(lk_dgfree_table)
@@ -165,9 +136,12 @@ def _lkball_pose_palette_jit(
     is_hxl = _s_b(is_hxl_table)
     is_ph = _s_b(is_ph_table)
     is_hydrogen = _s_b(is_hydrogen_table)
+    is_carbon_lk = _s_b(is_carbon_lk_table)
 
-    heavy = jnp.logical_not(is_hydrogen)
-    is_polar = jnp.logical_and(heavy, jnp.logical_or(is_donor, is_acc))
+    heavy = xp.logical_not(is_hydrogen)
+    # The donor flag of the pair potential is the atom type's own. Which
+    # donors are polar is a narrower question: see ``_atype_is_hbond_donor``.
+    is_polar = xp.logical_and(heavy, xp.logical_or(_s_b(is_polar_donor_table), is_acc))
 
     # Acceptor bases + donor Hs.
     B_loc = B_local_table[bti_of_atom, local_for_atom]
@@ -178,17 +152,15 @@ def _lkball_pose_palette_jit(
     B_valid = (B_loc >= 0) & atom_is_real
     B0_valid = (B0_loc >= 0) & atom_is_real
     H_valid = (H_loc >= 0) & atom_is_real[:, :, None]
-    B_idx = jnp.where(B_valid, block_offset + jnp.where(B_valid, B_loc, 0), -1)
-    B0_idx = jnp.where(
-        B0_valid, block_offset + jnp.where(B0_valid, B0_loc, 0), -1
-    )
-    att_H_idx = jnp.where(
+    B_idx = xp.where(B_valid, block_offset + xp.where(B_valid, B_loc, 0), -1)
+    B0_idx = xp.where(B0_valid, block_offset + xp.where(B0_valid, B0_loc, 0), -1)
+    att_H_idx = xp.where(
         H_valid,
-        block_offset[:, :, None] + jnp.where(H_valid, H_loc, 0),
+        block_offset[:, :, None] + xp.where(H_valid, H_loc, 0),
         -1,
     )
-    acc_hyb_out = jnp.where(atom_is_real, acc_hyb_pose, 0)
-    n_H_out = jnp.sum(H_valid.astype(jnp.int32), axis=-1)
+    acc_hyb_out = xp.where(atom_is_real, acc_hyb_pose, 0)
+    n_H_out = xp.sum(H_valid.astype(xp.int32), axis=-1)
 
     return (
         lj_radius,
@@ -202,12 +174,13 @@ def _lkball_pose_palette_jit(
         is_polar,
         heavy,
         atom_is_real,
-        B_idx.astype(jnp.int32),
-        B0_idx.astype(jnp.int32),
-        acc_hyb_out.astype(jnp.int32),
-        att_H_idx.astype(jnp.int32),
+        B_idx.astype(xp.int32),
+        B0_idx.astype(xp.int32),
+        acc_hyb_out.astype(xp.int32),
+        att_H_idx.astype(xp.int32),
         H_valid,
-        n_H_out,
+        n_H_out.astype(xp.int32),
+        is_carbon_lk,
     )
 
 
@@ -225,14 +198,7 @@ class LKBallTermState:
     coordinate layout. Float arrays are per-atom LK parameters.
     """
 
-    # Overall gate — when ``False`` the term evaluates the parity-preserving
-    # fallback (zeros for every channel). This is a static (Python bool)
-    # flag; we expose it as an int32 array so it flows through the pytree
-    # cleanly.
-    enabled: jax.Array  # int32 scalar; 1=full path, 0=fallback
-
-    # Per-atom LK params, [n_poses, max_n_atoms_per_pose]. For the
-    # fallback path these are zeros.
+    # Per-atom LK params, [n_poses, max_n_atoms_per_pose].
     lj_radius: jax.Array
     lk_dgfree: jax.Array
     lk_lambda: jax.Array
@@ -241,6 +207,11 @@ class LKBallTermState:
     is_acceptor: jax.Array
     is_hydroxyl: jax.Array
     is_polarh: jax.Array
+    # LK-carbon flag (CH1/CH2/CH3/Caro; Rosetta
+    # ``Etable::initialize_carbontypes_to_linearize_fasol``, as in tmol
+    # 1.0.0). Carbon-carbon pairs raise the LK ``d_min`` to 4.2 A. Stored
+    # float32 like the other is_* flags.
+    is_carbon_lk: jax.Array
 
     # Polar-atom mask, [n_poses, max_n_atoms_per_pose].
     is_polar: jax.Array
@@ -279,8 +250,8 @@ class LKBallTermState:
     bonded_path_length: jax.Array
 
     # ---- Optional NL state (populated only when use_neighbor_list=True). #
-    # neighbor_idx       : [P, N, max_nbr] int32 (FULL list — asymmetric
-    #                      polar→occluder gate, so we keep both directions)
+    # neighbor_idx       : [P, N, max_nbr] int32 (FULL list - asymmetric
+    #                      polar→occluder gate, so both directions are kept)
     # neighbor_mask      : [P, N, max_nbr] bool
     # bpl_neighbor       : [P, N, max_nbr] int32 (gathered bonded-path-length)
     neighbor_idx: Any = None
@@ -288,9 +259,9 @@ class LKBallTermState:
     bpl_neighbor: Any = None
 
     # ---- Optional flat edge-list state (single-template P==1 fast path) --- #
-    # Padding-free FULL (asymmetric) edge list; replaces [P, N, max_nbr] for
-    # the batched coords_override path. LKBall is ~80% of the score gradient,
-    # so this is the dominant speedup lever (same edge-list pattern as LJLK).
+    # Padding-free FULL (asymmetric) edge list of the real neighbour pairs,
+    # read by the batched coords_override path in place of the padded
+    # [P, N, max_nbr] layout (the same edge-list pattern as LJLK).
     edge_i: Any = None
     edge_j: Any = None
     edge_bpl: Any = None
@@ -310,22 +281,10 @@ class LKBallEnergyTerm(EnergyTerm):
         :class:`jtmol.database.ParameterDatabase` containing an
         ``scoring.ljlk`` sub-database with the LK globals and per-atom
         parameters.
-    mode
-        ``"auto"`` (default): run the full port when polar-atom
-        metadata is available on the pose stack's
-        :class:`PackedBlockTypes`; fall back to zeros otherwise.
-        ``"fallback"``: always return zeros (useful for testing).
-        ``"full"``: always attempt the full path; raises at setup time
-        if required metadata is missing.
     defaults
         Optional override for the LK-ball tunables
         (:class:`LKBallDefaults`). Usually left at
         :data:`~jtmol.score.lk_ball.potentials.LK_BALL_DEFAULTS`.
-    max_n_neighbors
-        Static upper bound on the number of bonded neighbors we
-        consider when placing waters. 4 is the upstream
-        ``MAX_N_WATER`` and covers every canonical backbone atom
-        (N / C / CA have ≤ 3 neighbors; OH has 2).
     n_waters
         How many water sites to place per polar atom. Upstream uses 4.
     """
@@ -333,39 +292,34 @@ class LKBallEnergyTerm(EnergyTerm):
     def __init__(
         self,
         param_db: Any,
-        mode: str = "auto",
         defaults: LKBallDefaults = LK_BALL_DEFAULTS,
-        max_n_neighbors: int = 4,
         n_waters: int = 4,
         max_H_per_donor: int = 3,
         use_neighbor_list: bool = False,
         neighbor_list_cutoff: float = 6.0,
     ):
-        # The full path uses ``safe_norm`` / ``safe_normalize`` (double-
-        # where trick) throughout the hot path and sanitizes NaN-sentinel
-        # waters at the entry of ``lk_ball_pair``, so it is now safe to
-        # differentiate through. ``mode="auto"`` enables it whenever the
-        # palette metadata is available; fallback returns zeros.
+        # The hot path uses ``safe_norm`` / ``safe_normalize`` (double-
+        # where trick) throughout and sanitizes NaN-sentinel waters at the
+        # entry of ``lk_ball_pair``, so it is safe to differentiate through.
         super().__init__(param_db)
-        if mode not in ("auto", "fallback", "full"):
-            raise ValueError(
-                f"mode must be one of 'auto', 'fallback', 'full'; got {mode!r}"
-            )
-        self.mode = mode
         self.defaults = defaults
-        self.max_n_neighbors = int(max_n_neighbors)
         self.n_waters = int(n_waters)
         # ``max_H_per_donor`` = upper bound on the number of polar Hs any
         # donor heavy atom in the pose carries. 3 covers the -NH3+ of LYS /
         # the N-terminus (three bonded Hs). Amide nitrogens carry 2.
         self.max_H_per_donor = int(max_H_per_donor)
-        # NL plumbing. We build a FULL (not half) cell list because lk_ball
-        # is directionally asymmetric — the polar→occluder gate distinguishes
+        # NL plumbing. The cell list is FULL (not half) because lk_ball
+        # is directionally asymmetric - the polar→occluder gate distinguishes
         # (i, j) from (j, i). Storing both directions doubles per-atom
         # neighbour count vs LJLK but is still ~25x smaller than dense [N, N]
         # at 6 Å on protein cores.
         self.use_neighbor_list = bool(use_neighbor_list)
         self.neighbor_list_cutoff = float(neighbor_list_cutoff)
+        # Compiled even when called eagerly. Run op by op, the all-pairs path
+        # builds arrays of N^2 x 4 x 4 x 3 entries, which on a structure of
+        # 12,360 atoms (7OPB) pass 2^31 and give wrong sums. Compiled, XLA fuses
+        # them away.
+        self._compiled_eval = jax.jit(self._eval_full)
 
     # ------------------------------------------------------------------ #
     # Metadata                                                            #
@@ -384,95 +338,44 @@ class LKBallEnergyTerm(EnergyTerm):
     # ------------------------------------------------------------------ #
 
     def setup_for_pose_stack(
-        self, pose_stack: Any, pbt: Any = None
+        self, pose_stack: Any, pbt: Any = None, *, bonded_path_length: Any = None
     ) -> LKBallTermState:
         """Materialize per-pose-atom metadata for the hot path.
 
-        Returns a :class:`LKBallTermState`. In ``fallback`` mode (or
-        ``auto`` when palette metadata is unavailable) every field is a
-        zero/empty array of the correct shape so the hot path still
-        produces ``{score_type: zeros([n_poses])}``.
+        Returns a :class:`LKBallTermState`.
+
+        ``bonded_path_length`` replaces the ``[P, N, N]`` count-pair matrix
+        in the returned state. A caller that takes the separations of its
+        own pair list from elsewhere passes a placeholder and skips the
+        O(N²) build.
         """
 
         if pbt is None:
             pbt = pose_stack.packed_block_types
 
-        n_poses = int(pose_stack.n_poses)
-        max_n_atoms_per_pose = int(pose_stack.max_n_atoms_per_pose)
-
-        shape = (n_poses, max_n_atoms_per_pose)
-        zero_f = jnp.zeros(shape, dtype=jnp.float32)
-        zero_b = jnp.zeros(shape, dtype=jnp.bool_)
-        zero_H = jnp.full(
-            (n_poses, max_n_atoms_per_pose, self.max_H_per_donor),
-            -1,
-            dtype=jnp.int32,
-        )
-        zero_H_mask = jnp.zeros_like(zero_H, dtype=jnp.bool_)
-        zero_i = jnp.zeros(shape, dtype=jnp.int32)
-        # Default bpl: all pairs are "far apart" (clamp value = 6 so
-        # count-pair weight = 1.0). This keeps fallback behavior stable.
-        bpl_clamp = 6
-        zero_bpl = jnp.full(
-            (n_poses, max_n_atoms_per_pose, max_n_atoms_per_pose),
-            bpl_clamp,
-            dtype=jnp.int32,
-        )
-
-        # ---------------- try to extract palette metadata --------------- #
-        try:
-            (
-                lj_radius_2d,
-                lk_dgfree_2d,
-                lk_lambda_2d,
-                lk_volume_2d,
-                is_donor_2d,
-                is_acc_2d,
-                is_hxl_2d,
-                is_ph_2d,
-                is_polar_2d,
-                is_occluder_2d,
-                is_real_2d,
-                B_idx_2d,
-                B0_idx_2d,
-                acc_hyb_2d,
-                att_H_idx_3d,
-                att_H_mask_3d,
-                n_att_H_2d,
-            ) = self._per_atom_full_palette(
-                pose_stack, pbt, self.max_n_neighbors, self.max_H_per_donor
-            )
-            bpl_3d = self._per_atom_bonded_path_length(pose_stack, pbt)
-            enabled = jnp.asarray(1, dtype=jnp.int32)
-        except (_LKBallSetupUnavailable, AttributeError) as exc:
-            if self.mode == "full":
-                raise RuntimeError(
-                    "LKBallEnergyTerm.mode='full' requested but the "
-                    "necessary palette metadata is missing: " + str(exc)
-                ) from exc
-            # Fallback: all zeros, disabled flag.
-            lj_radius_2d = zero_f
-            lk_dgfree_2d = zero_f
-            lk_lambda_2d = zero_f
-            lk_volume_2d = zero_f
-            is_donor_2d = zero_b
-            is_acc_2d = zero_b
-            is_hxl_2d = zero_b
-            is_ph_2d = zero_b
-            is_polar_2d = zero_b
-            is_occluder_2d = zero_b
-            is_real_2d = zero_b
-            B_idx_2d = jnp.full(shape, -1, dtype=jnp.int32)
-            B0_idx_2d = jnp.full(shape, -1, dtype=jnp.int32)
-            acc_hyb_2d = zero_i
-            att_H_idx_3d = zero_H
-            att_H_mask_3d = zero_H_mask
-            n_att_H_2d = zero_i
-            bpl_3d = zero_bpl
-            enabled = jnp.asarray(0, dtype=jnp.int32)
-
-        if self.mode == "fallback":
-            enabled = jnp.asarray(0, dtype=jnp.int32)
+        (
+            lj_radius_2d,
+            lk_dgfree_2d,
+            lk_lambda_2d,
+            lk_volume_2d,
+            is_donor_2d,
+            is_acc_2d,
+            is_hxl_2d,
+            is_ph_2d,
+            is_polar_2d,
+            is_occluder_2d,
+            is_real_2d,
+            B_idx_2d,
+            B0_idx_2d,
+            acc_hyb_2d,
+            att_H_idx_3d,
+            att_H_mask_3d,
+            n_att_H_2d,
+            is_carbon_lk_2d,
+        ) = self._per_atom_full_palette(pose_stack, pbt, self.max_H_per_donor)
+        bpl_3d = bonded_path_length
+        if bpl_3d is None:
+            bpl_3d = pairwise_bonded_path_length(pose_stack, pbt)
 
         # Optional cell-list construction. lk_ball needs a FULL list (not
         # half) because the polar→occluder gate is asymmetric: contributions
@@ -484,7 +387,7 @@ class LKBallEnergyTerm(EnergyTerm):
         edge_i = None
         edge_j = None
         edge_bpl = None
-        if self.use_neighbor_list and bool(enabled):
+        if self.use_neighbor_list:
             nbr_idx, _n_nbrs, nbr_mask = build_cell_list(
                 pose_stack.coords,
                 cutoff=self.neighbor_list_cutoff,
@@ -503,7 +406,6 @@ class LKBallEnergyTerm(EnergyTerm):
                 edge_bpl = jnp.asarray(np.asarray(bpl_neighbor)[0][ii, kk])
 
         return LKBallTermState(
-            enabled=enabled,
             lj_radius=lj_radius_2d,
             lk_dgfree=lk_dgfree_2d,
             lk_lambda=lk_lambda_2d,
@@ -512,6 +414,7 @@ class LKBallEnergyTerm(EnergyTerm):
             is_acceptor=is_acc_2d.astype(jnp.float32),
             is_hydroxyl=is_hxl_2d.astype(jnp.float32),
             is_polarh=is_ph_2d.astype(jnp.float32),
+            is_carbon_lk=is_carbon_lk_2d.astype(jnp.float32),
             is_polar=is_polar_2d,
             is_occluder=is_occluder_2d,
             is_real=is_real_2d,
@@ -543,41 +446,14 @@ class LKBallEnergyTerm(EnergyTerm):
         """Evaluate the four LK-ball channels for every pose."""
 
         coords = pose_stack.coords if coords_override is None else coords_override
-        coords = jnp.asarray(coords)
-        n_poses = coords.shape[0]
-
-        # Build a zero fallback whose dtype matches whatever the full
-        # path will produce (``_eval_full`` promotes via jnp math, so
-        # with ``jax_enable_x64`` the full-path output is f64 while a
-        # raw ``jnp.zeros`` defaults to f32; abstractly evaluating the
-        # full path tells us what dtype to use).
-        out_dtype = jax.eval_shape(
-            lambda c: self._eval_full(c, term_state), coords
-        )[ScoreType.lk_ball_iso].dtype
-
-        return jax.lax.cond(
-            term_state.enabled > 0,
-            lambda _: self._eval_full(coords, term_state),
-            lambda _: self._eval_zeros(n_poses, dtype=out_dtype),
-            operand=None,
-        )
+        return self._compiled_eval(jnp.asarray(coords), term_state)
 
     # ------------------------------------------------------------------ #
     # Hot path internals                                                  #
     # ------------------------------------------------------------------ #
 
-    def _eval_zeros(self, n_poses: int, dtype=jnp.float32) -> dict:
-        """Parity-preserving: all four channels are zero per pose."""
-        z = jnp.zeros((n_poses,), dtype=dtype)
-        return {
-            ScoreType.lk_ball_iso: z,
-            ScoreType.lk_ball: z,
-            ScoreType.lk_bridge: z,
-            ScoreType.lk_bridge_uncpl: z,
-        }
-
     def _eval_full(self, coords: jax.Array, state: LKBallTermState) -> dict:
-        """Full (upstream-faithful) lk-ball over all atom pairs."""
+        """LK-ball over all atom pairs."""
 
         n_poses, max_n_atoms, _ = coords.shape
 
@@ -642,6 +518,7 @@ class LKBallEnergyTerm(EnergyTerm):
             "is_acceptor": state.is_acceptor,
             "is_hydroxyl": state.is_hydroxyl,
             "is_polarh": state.is_polarh,
+            "is_carbon_lk": state.is_carbon_lk,
             "is_polar": state.is_polar,
             "is_occluder": state.is_occluder,
             "is_real": state.is_real,
@@ -703,7 +580,7 @@ class LKBallEnergyTerm(EnergyTerm):
         n_atoms = coords.shape[0]
 
         # Gather acceptor base coordinates via ``take_along_axis``-like
-        # safe gather. -1 is clipped to 0; we zero-out downstream via the
+        # safe gather. -1 is clipped to 0; the result is zeroed downstream by the
         # acceptor-flag gate in ``place_waters_for_polar_atom``.
         safe_B = jnp.where(B_idx >= 0, B_idx, 0)
         safe_B0 = jnp.where(B0_idx >= 0, B0_idx, 0)
@@ -747,10 +624,10 @@ class LKBallEnergyTerm(EnergyTerm):
     ) -> jax.Array:
         """NL variant of :meth:`_score_all_pairs`.
 
-        ``nbr_idx`` is a FULL (non-half) list — both (i, j) and (j, i) are
-        present when within cutoff — because the polar→occluder gate is
-        asymmetric. Same lk_ball_pair call as the dense path; we just
-        gather j-side coords / waters / params along the neighbour axis
+        ``nbr_idx`` is a FULL (non-half) list - both (i, j) and (j, i) are
+        present when within cutoff - because the polar→occluder gate is
+        asymmetric. Same lk_ball_pair call as the dense path; the j-side
+        coords / waters / params are gathered along the neighbour axis
         instead of materialising the [N, N] meshgrid.
         """
 
@@ -775,6 +652,8 @@ class LKBallEnergyTerm(EnergyTerm):
                 "j_is_polarh": state["is_polarh"][j],
                 "i_is_acceptor": state["is_acceptor"][i],
                 "j_is_acceptor": state["is_acceptor"][j],
+                "i_is_carbon_lk": state["is_carbon_lk"][i],
+                "j_is_carbon_lk": state["is_carbon_lk"][j],
             }
             bpl = bpl_neighbor[i, k]
             res = lk_ball_pair(
@@ -816,9 +695,9 @@ class LKBallEnergyTerm(EnergyTerm):
         """Edge-list variant of :meth:`_score_all_pairs_nl`.
 
         Same ``lk_ball_pair`` math over a flat, padding-free ``[E]`` list of
-        real (i, j) neighbour pairs built once at setup. LKBall dominates the
-        score gradient, so dropping the ~60% padded-slot waste and the padded
-        backward scatter is the single largest speedup in the function.
+        the real (i, j) neighbour pairs built once at setup. The list holds no
+        padded slots, so neither the pair evaluation nor its backward scatter
+        touches one.
         """
         ci = coords[edge_i]  # [E, 3]
         cj = coords[edge_j]
@@ -832,32 +711,42 @@ class LKBallEnergyTerm(EnergyTerm):
             return state[f][edge_j]
 
         params = {
-            "i_lj_radius": gi("lj_radius"), "j_lj_radius": gj("lj_radius"),
-            "i_lk_dgfree": gi("lk_dgfree"), "i_lk_lambda": gi("lk_lambda"),
+            "i_lj_radius": gi("lj_radius"),
+            "j_lj_radius": gj("lj_radius"),
+            "i_lk_dgfree": gi("lk_dgfree"),
+            "i_lk_lambda": gi("lk_lambda"),
             "j_lk_volume": gj("lk_volume"),
-            "i_is_donor": gi("is_donor"), "j_is_donor": gj("is_donor"),
-            "i_is_hydroxyl": gi("is_hydroxyl"), "j_is_hydroxyl": gj("is_hydroxyl"),
-            "i_is_polarh": gi("is_polarh"), "j_is_polarh": gj("is_polarh"),
-            "i_is_acceptor": gi("is_acceptor"), "j_is_acceptor": gj("is_acceptor"),
+            "i_is_donor": gi("is_donor"),
+            "j_is_donor": gj("is_donor"),
+            "i_is_hydroxyl": gi("is_hydroxyl"),
+            "j_is_hydroxyl": gj("is_hydroxyl"),
+            "i_is_polarh": gi("is_polarh"),
+            "j_is_polarh": gj("is_polarh"),
+            "i_is_acceptor": gi("is_acceptor"),
+            "j_is_acceptor": gj("is_acceptor"),
+            "i_is_carbon_lk": gi("is_carbon_lk"),
+            "j_is_carbon_lk": gj("is_carbon_lk"),
         }
 
         def pair_at(coord_i, waters_i, coord_j, waters_j, prm, bpl):
             res = lk_ball_pair(
-                coord_i=coord_i, waters_i=waters_i,
-                coord_j=coord_j, waters_j=waters_j,
-                params=prm, defaults=self.defaults, bonded_path_length=bpl,
+                coord_i=coord_i,
+                waters_i=waters_i,
+                coord_j=coord_j,
+                waters_j=waters_j,
+                params=prm,
+                defaults=self.defaults,
+                bonded_path_length=bpl,
             )
-            return jnp.stack(
-                [res.lk_iso, res.lk_ball, res.lk_bridge, res.lk_bridge_uncpl]
-            )
+            return jnp.stack([res.lk_iso, res.lk_ball, res.lk_bridge, res.lk_bridge_uncpl])
 
         per_pair = jax.vmap(pair_at)(ci, wi, cj, wj, params, edge_bpl)  # [E, 4]
         # Per-edge polar->occluder gate. nbr_mask & is_real are already true for
         # every real edge, so only the asymmetric polar/occluder test remains --
         # bit-for-bit the same gate as _score_all_pairs_nl.
-        gate = (
-            gi("is_polar") & gj("is_occluder") & gi("is_real") & gj("is_real")
-        ).astype(jnp.float32)[:, None]  # [E, 1]
+        gate = (gi("is_polar") & gj("is_occluder") & gi("is_real") & gj("is_real")).astype(
+            jnp.float32
+        )[:, None]  # [E, 1]
         return jnp.sum(per_pair * gate, axis=0)  # [4]
 
     def _score_all_pairs(
@@ -888,6 +777,8 @@ class LKBallEnergyTerm(EnergyTerm):
                 "j_is_polarh": state["is_polarh"][j],
                 "i_is_acceptor": state["is_acceptor"][i],
                 "j_is_acceptor": state["is_acceptor"][j],
+                "i_is_carbon_lk": state["is_carbon_lk"][i],
+                "j_is_carbon_lk": state["is_carbon_lk"][j],
             }
             bpl = state["bonded_path_length"][i, j]
             res = lk_ball_pair(
@@ -921,39 +812,35 @@ class LKBallEnergyTerm(EnergyTerm):
     # Palette metadata extraction                                         #
     # ------------------------------------------------------------------ #
 
-    def _annotate_pbt_ljlk_tables(self, pbt: Any) -> None:
-        """Cache per-BT LJLK palette tables on ``pbt`` once.
+    def palette_tables(self, pbt: Any, max_H_per_donor: int) -> list:
+        """The tables ``[n_types, max_n_atoms, ...]`` of the atoms of the block
+        types, in the order :func:`_lkball_pose_palette` takes them. They are
+        kept on the palette by what they follow from in the databases."""
+        ljlk = self.param_db.scoring.ljlk
+        hbond = self.param_db.scoring.hbond
+        radii = kept_on(
+            pbt, ("lk_ball radii", ljlk_parameters(ljlk)), lambda: self._ljlk_tables(pbt, ljlk)
+        )
+        flags = kept_on(pbt, ("lk_ball flags", id(hbond)), lambda: self._polar_flags(pbt), hbond)
+        bases = kept_on(
+            pbt,
+            ("lk_ball bases", max_H_per_donor, id(hbond)),
+            lambda: self._acceptor_bases(pbt, max_H_per_donor),
+            hbond,
+        )
+        *polar, carbon = flags
+        return [*radii, *polar, *bases, carbon]
 
-        After this call ``pbt`` exposes four per-(BT, atom) float32 tables
-        (``lkball_bt_lj_radius``, ``lkball_bt_lk_dgfree``,
-        ``lkball_bt_lk_lambda``, ``lkball_bt_lk_volume``) ready for the
-        pure-JAX scatter in :func:`_lkball_pose_palette_jit`.
-        """
-        if hasattr(pbt, "lkball_bt_lj_radius"):
-            return
-        try:
-            ljlk = self.param_db.scoring.ljlk
-        except AttributeError as e:
-            raise _LKBallSetupUnavailable(
-                "param_db.scoring.ljlk not available"
-            ) from e
-
+    def _ljlk_tables(self, pbt: Any, ljlk: Any) -> list:
+        """LJ radius and LK free energy, correlation length and volume."""
         type_params = list(ljlk.atom_type_parameters)
         type_names = [p.name for p in type_params]
         name_to_idx = {n: i for i, n in enumerate(type_names)}
 
-        lj_radius_table = np.asarray(
-            [p.lj_radius for p in type_params], dtype=np.float32
-        )
-        lk_dgfree_table = np.asarray(
-            [p.lk_dgfree for p in type_params], dtype=np.float32
-        )
-        lk_lambda_table = np.asarray(
-            [p.lk_lambda for p in type_params], dtype=np.float32
-        )
-        lk_volume_table = np.asarray(
-            [p.lk_volume for p in type_params], dtype=np.float32
-        )
+        lj_radius_table = np.asarray([p.lj_radius for p in type_params], dtype=np.float32)
+        lk_dgfree_table = np.asarray([p.lk_dgfree for p in type_params], dtype=np.float32)
+        lk_lambda_table = np.asarray([p.lk_lambda for p in type_params], dtype=np.float32)
+        lk_volume_table = np.asarray([p.lk_volume for p in type_params], dtype=np.float32)
 
         chem_db = pbt.chem_db
         chem_atom_type_names = [at.name for at in chem_db.atom_types]
@@ -971,33 +858,39 @@ class LKBallEnergyTerm(EnergyTerm):
             out = tab[safe_idx]
             return np.where(ljlk_idx_np >= 0, out, 0.0).astype(np.float32)
 
-        setattr(pbt, "lkball_bt_lj_radius", jnp.asarray(_gather(lj_radius_table)))
-        setattr(pbt, "lkball_bt_lk_dgfree", jnp.asarray(_gather(lk_dgfree_table)))
-        setattr(pbt, "lkball_bt_lk_lambda", jnp.asarray(_gather(lk_lambda_table)))
-        setattr(pbt, "lkball_bt_lk_volume", jnp.asarray(_gather(lk_volume_table)))
+        tables = (lj_radius_table, lk_dgfree_table, lk_lambda_table, lk_volume_table)
+        return [as_jnp(_gather(x)) for x in tables]
 
-    def _annotate_pbt_polar_flags(self, pbt: Any) -> None:
-        """Cache per-BT polar-flag tables on ``pbt`` once.
+    def _atype_is_hbond_donor(self, atom_types: Any) -> np.ndarray:
+        """Donor atom types that carry a donor type in the hbond database.
 
-        Produces four bool ``[n_types, max_n_atoms]`` arrays
-        (donor / acceptor / hydroxyl / polarh) plus ``is_hydrogen`` for
-        the heavy-atom gate. Everything depends only on the palette +
-        chemical DB, not on pose layout.
+        tmol 1.0 builds waters on, and scores as polar, only those donors: a
+        flagged donor without a donor type there (the glycosidic ``Nglyc`` of
+        a glycosylated asparagine keeps a polar hydrogen) is an occluder.
+
+        The pair potential does not read this. Its donor flag, which picks the
+        separation of a donor and an acceptor, is the atom type's own, so the
+        nitrogen of proline is a donor there though it builds no water.
         """
-        if hasattr(pbt, "lkball_bt_is_donor"):
-            return
+        typed = {d.d for d in self.param_db.scoring.hbond.donor_atom_types}
+        return np.asarray([at.is_donor and at.name in typed for at in atom_types], dtype=bool)
+
+    def _polar_flags(self, pbt: Any) -> list:
+        """The flags donor, donor with a water, acceptor, hydroxyl, polar
+        hydrogen, hydrogen, for the heavy-atom gate, and the carbon types of
+        the C-C desolvation flatten (upstream #393)."""
         chem_db = pbt.chem_db
-        chem_is_donor = np.asarray(
-            [at.is_donor for at in chem_db.atom_types], dtype=bool
-        )
-        chem_is_acc = np.asarray(
-            [at.is_acceptor for at in chem_db.atom_types], dtype=bool
-        )
-        chem_is_hxl = np.asarray(
-            [at.is_hydroxyl for at in chem_db.atom_types], dtype=bool
-        )
-        chem_is_ph = np.asarray(
-            [at.is_polarh for at in chem_db.atom_types], dtype=bool
+        chem_is_donor = np.asarray([at.is_donor for at in chem_db.atom_types], dtype=bool)
+        chem_is_polar_donor = self._atype_is_hbond_donor(chem_db.atom_types)
+        chem_is_acc = np.asarray([at.is_acceptor for at in chem_db.atom_types], dtype=bool)
+        chem_is_hxl = np.asarray([at.is_hydroxyl for at in chem_db.atom_types], dtype=bool)
+        chem_is_ph = np.asarray([at.is_polarh for at in chem_db.atom_types], dtype=bool)
+        # Rosetta's ``Etable::initialize_carbontypes_to_linearize_fasol``
+        # (as in tmol 1.0.0): carbon types whose C-C pairs get the flattened
+        # LK desolvation ramp.
+        chem_is_carbon_lk = np.asarray(
+            [at.name in ("CH1", "CH2", "CH3", "Caro") for at in chem_db.atom_types],
+            dtype=bool,
         )
 
         atom_types_np = np.asarray(pbt.atom_types)
@@ -1008,57 +901,26 @@ class LKBallEnergyTerm(EnergyTerm):
             out = tab[safe_types]
             return np.where(real, out, False)
 
-        setattr(pbt, "lkball_bt_is_donor", jnp.asarray(_g(chem_is_donor)))
-        setattr(pbt, "lkball_bt_is_acc", jnp.asarray(_g(chem_is_acc)))
-        setattr(pbt, "lkball_bt_is_hxl", jnp.asarray(_g(chem_is_hxl)))
-        setattr(pbt, "lkball_bt_is_ph", jnp.asarray(_g(chem_is_ph)))
-        is_hydrogen_per_block = np.asarray(pbt.atom_is_hydrogen, dtype=bool)
-        setattr(
-            pbt,
-            "lkball_bt_is_hydrogen",
-            jnp.asarray(is_hydrogen_per_block),
-        )
+        polar = (chem_is_donor, chem_is_polar_donor, chem_is_acc, chem_is_hxl, chem_is_ph)
+        is_hydrogen = np.asarray(pbt.atom_is_hydrogen, dtype=bool)
+        return [as_jnp(x) for x in (*map(_g, polar), is_hydrogen, _g(chem_is_carbon_lk))]
 
-    def _annotate_pbt_acceptor_bases(self, pbt: Any, max_H_per_donor: int) -> None:
-        """Cache per-BT acceptor-base / donor-H tables on ``pbt``.
+    def _acceptor_bases(self, pbt: Any, max_H_per_donor: int) -> list:
+        """The bases of the acceptors and the hydrogens of the donors.
 
-        These are a pure function of the palette: each block type's
-        intra-residue bond graph and per-atom-type flags determine (for
-        every atom) its acceptor B/B0 (local indices) and its attached
-        polar hydrogen list. The scatter into per-pose coords is done
-        below with pure-JAX gathers — no Python loops on the hot path.
-
-        Attached attributes on ``pbt`` (all ``int32``):
-
-        * ``lkball_bt_B_local``   ``[n_types, max_atoms_block]``
-        * ``lkball_bt_B0_local``  ``[n_types, max_atoms_block]``
-        * ``lkball_bt_acc_hyb``   ``[n_types, max_atoms_block]``
-        * ``lkball_bt_H_local``   ``[n_types, max_atoms_block, max_H_per_donor]``
-        * ``lkball_bt_n_H``       ``[n_types, max_atoms_block]``
+        The bond graph of a block type and the flags of its atom types give
+        for every atom the local indices of its bases ``B`` and ``B0``, its
+        acceptor hybridization and the polar hydrogens attached to it, the
+        last as ``[n_types, max_n_atoms, max_H_per_donor]``.
         """
-        attr = f"lkball_bt_B_local_k{max_H_per_donor}"
-        if hasattr(pbt, attr):
-            return
-
         chem_db = pbt.chem_db
         atom_types_list = list(chem_db.atom_types)
-        atype_is_donor = np.asarray(
-            [a.is_donor for a in atom_types_list], dtype=bool
-        )
-        atype_is_acceptor = np.asarray(
-            [a.is_acceptor for a in atom_types_list], dtype=bool
-        )
-        atype_is_polarh = np.asarray(
-            [a.is_polarh for a in atom_types_list], dtype=bool
-        )
-        atype_is_hydrogen = np.asarray(
-            [a.element == "H" for a in atom_types_list], dtype=bool
-        )
+        atype_is_donor = self._atype_is_hbond_donor(atom_types_list)
+        atype_is_acceptor = np.asarray([a.is_acceptor for a in atom_types_list], dtype=bool)
+        atype_is_polarh = np.asarray([a.is_polarh for a in atom_types_list], dtype=bool)
+        atype_is_hydrogen = np.asarray([a.element == "H" for a in atom_types_list], dtype=bool)
         atype_hybridization = np.asarray(
-            [
-                _HYB_NAME_TO_INT.get(a.acceptor_hybridization, 0)
-                for a in atom_types_list
-            ],
+            [_HYB_NAME_TO_INT.get(a.acceptor_hybridization, 0) for a in atom_types_list],
             dtype=np.int32,
         )
 
@@ -1072,10 +934,7 @@ class LKBallEnergyTerm(EnergyTerm):
         B_local = np.full((n_types, max_atoms_block), -1, dtype=np.int32)
         B0_local = np.full((n_types, max_atoms_block), -1, dtype=np.int32)
         acc_hyb = np.zeros((n_types, max_atoms_block), dtype=np.int32)
-        H_local = np.full(
-            (n_types, max_atoms_block, max_H_per_donor), -1, dtype=np.int32
-        )
-        n_H = np.zeros((n_types, max_atoms_block), dtype=np.int32)
+        H_local = np.full((n_types, max_atoms_block, max_H_per_donor), -1, dtype=np.int32)
 
         for bt in range(n_types):
             n_ats = int(pbt_n_atoms[bt])
@@ -1083,8 +942,8 @@ class LKBallEnergyTerm(EnergyTerm):
                 continue
             ats_here = atom_types_pbt[bt, :n_ats]
 
-            # Per-BT adjacency list (intra-block only; inter-block bonds
-            # are ignored for LK ball, matching the simplified port).
+            # Per-BT adjacency list (intra-block only: no acceptor of the
+            # amino acids or nucleotides has a base in another block).
             n_b = int(n_bonds_pbt[bt])
             adj: list[list[int]] = [[] for _ in range(n_ats)]
             for e in range(n_b):
@@ -1109,166 +968,60 @@ class LKBallEnergyTerm(EnergyTerm):
                             if k < max_H_per_donor:
                                 H_local[bt, local_i, k] = nbr
                                 k += 1
-                    n_H[bt, local_i] = k
 
                 # Acceptor -> (B_local, B0_local) by hybridization rules.
                 if atype_is_acceptor[at_i]:
                     hyb = int(atype_hybridization[at_i])
+                    bL, b0L = _pick_intra_block_acceptor_bases(
+                        local_i, hyb, adj, ats_here, atype_is_hydrogen
+                    )
+                    # Upstream builds no water for an acceptor without two
+                    # distinct base atoms: the water frame is undefined.
+                    if bL < 0 or b0L < 0:
+                        bL, b0L, hyb = -1, -1, 0
                     acc_hyb[bt, local_i] = hyb
-
-                    bL = -1
-                    b0L = -1
-                    if hyb == 1:  # sp2
-                        for nbr in adj[local_i]:
-                            at_nbr = int(ats_here[nbr])
-                            if at_nbr < 0:
-                                continue
-                            if not atype_is_hydrogen[at_nbr]:
-                                bL = nbr
-                                break
-                        if bL >= 0:
-                            for nbr2 in adj[bL]:
-                                if nbr2 == local_i:
-                                    continue
-                                at_nbr2 = int(ats_here[nbr2])
-                                if at_nbr2 < 0:
-                                    continue
-                                b0L = nbr2
-                                break
-                    elif hyb == 2:  # sp3
-                        for nbr in adj[local_i]:
-                            at_nbr = int(ats_here[nbr])
-                            if at_nbr < 0:
-                                continue
-                            if atype_is_hydrogen[at_nbr]:
-                                b0L = nbr
-                                break
-                        for nbr in adj[local_i]:
-                            if nbr == b0L:
-                                continue
-                            at_nbr = int(ats_here[nbr])
-                            if at_nbr < 0:
-                                continue
-                            bL = nbr
-                            break
-                    elif hyb == 3:  # ring
-                        for nbr in adj[local_i]:
-                            at_nbr = int(ats_here[nbr])
-                            if at_nbr < 0:
-                                continue
-                            if atype_is_hydrogen[at_nbr]:
-                                continue
-                            if bL < 0:
-                                bL = nbr
-                            elif b0L < 0:
-                                b0L = nbr
-                                break
-
-                    if bL >= 0 and b0L < 0:
-                        b0L = bL
                     B_local[bt, local_i] = bL
                     B0_local[bt, local_i] = b0L
 
-        setattr(pbt, attr, jnp.asarray(B_local, dtype=jnp.int32))
-        setattr(
-            pbt,
-            f"lkball_bt_B0_local_k{max_H_per_donor}",
-            jnp.asarray(B0_local, dtype=jnp.int32),
-        )
-        setattr(
-            pbt,
-            f"lkball_bt_acc_hyb_k{max_H_per_donor}",
-            jnp.asarray(acc_hyb, dtype=jnp.int32),
-        )
-        setattr(
-            pbt,
-            f"lkball_bt_H_local_k{max_H_per_donor}",
-            jnp.asarray(H_local, dtype=jnp.int32),
-        )
-        setattr(
-            pbt,
-            f"lkball_bt_n_H_k{max_H_per_donor}",
-            jnp.asarray(n_H, dtype=jnp.int32),
-        )
-
-    def _per_atom_bonded_path_length(
-        self, pose_stack: Any, pbt: Any
-    ) -> jax.Array:
-        """Pose-level pairwise bonded path distance.
-
-        Delegates to :func:`jtmol.score.common.count_pair.pairwise_bonded_path_length`,
-        which threads intra-residue path distances with
-        ``pose_stack.inter_block_bondsep`` through every
-        (conn_a, conn_b) pair so cross-residue BPL is correct for
-        peptide-bonded atoms (e.g., ``O(res N) ↔ H(res N+1)`` resolves
-        to 3 bonds → count-pair weight 0, matching upstream).
-        """
-        return pairwise_bonded_path_length(pose_stack, pbt)
+        return [as_jnp(x) for x in (B_local, B0_local, acc_hyb, H_local)]
 
     def _per_atom_full_palette(
         self,
         pose_stack: Any,
         pbt: Any,
-        max_n_neighbors: int,
         max_H_per_donor: int,
     ) -> Tuple[
-        jax.Array, jax.Array, jax.Array, jax.Array,  # lj/dgfree/lambda/volume
-        jax.Array, jax.Array, jax.Array, jax.Array, jax.Array,  # flags
+        jax.Array,
+        jax.Array,
+        jax.Array,
+        jax.Array,  # lj/dgfree/lambda/volume
+        jax.Array,
+        jax.Array,
+        jax.Array,
+        jax.Array,
+        jax.Array,  # flags
         jax.Array,  # is_occluder
         jax.Array,  # is_real
-        jax.Array, jax.Array, jax.Array,  # B_idx, B0_idx, acc_hyb
-        jax.Array, jax.Array, jax.Array,  # attached_H_idx, _mask, n_H
+        jax.Array,
+        jax.Array,
+        jax.Array,  # B_idx, B0_idx, acc_hyb
+        jax.Array,
+        jax.Array,
+        jax.Array,  # attached_H_idx, _mask, n_H
     ]:
         """Batched per-pose-atom scatter of all LK-ball palette tables.
 
-        Consolidates every LK-ball palette scatter (simple LJ/LK params,
-        polar flags, acceptor bases, donor Hs) into a single jit-compiled
-        function :func:`_lkball_pose_palette_jit`. ``max_n_neighbors`` is
-        accepted for backwards compatibility but unused.
+        :func:`_lkball_pose_palette` on the host.
         """
-        del max_n_neighbors  # ponytail: kept on the public ctor for compat
-        # Ensure every palette-level cache is populated. Idempotent.
-        self._annotate_pbt_ljlk_tables(pbt)
-        self._annotate_pbt_polar_flags(pbt)
-        self._annotate_pbt_acceptor_bases(pbt, max_H_per_donor)
-
-        bti = jnp.asarray(pose_stack.block_type_ind, dtype=jnp.int32)
-        offsets = jnp.asarray(pose_stack.block_coord_offset, dtype=jnp.int32)
-        n_atoms_per_type = jnp.asarray(pbt.n_atoms, dtype=jnp.int32)
-        A = int(pose_stack.max_n_atoms_per_pose)
-
-        return _lkball_pose_palette_jit(
-            bti,
-            offsets,
-            n_atoms_per_type,
-            pbt.lkball_bt_lj_radius,
-            pbt.lkball_bt_lk_dgfree,
-            pbt.lkball_bt_lk_lambda,
-            pbt.lkball_bt_lk_volume,
-            pbt.lkball_bt_is_donor,
-            pbt.lkball_bt_is_acc,
-            pbt.lkball_bt_is_hxl,
-            pbt.lkball_bt_is_ph,
-            pbt.lkball_bt_is_hydrogen,
-            getattr(pbt, f"lkball_bt_B_local_k{max_H_per_donor}"),
-            getattr(pbt, f"lkball_bt_B0_local_k{max_H_per_donor}"),
-            getattr(pbt, f"lkball_bt_acc_hyb_k{max_H_per_donor}"),
-            getattr(pbt, f"lkball_bt_H_local_k{max_H_per_donor}"),
-            A,
+        index = get_pose_atom_index(pose_stack, pbt)
+        offsets = np.asarray(pose_stack.block_coord_offset, dtype=np.int32)
+        tables = self.palette_tables(pbt, max_H_per_donor)
+        out = _lkball_pose_palette(np, offsets, *index, *map(np.asarray, tables))
+        # the flags the pair potential multiplies with, as floats
+        return tuple(
+            as_jnp(x, dtype=np.float32 if k in (4, 5, 6, 7, 17) else None)
+            for k, x in enumerate(out)
         )
-
-# --------------------------------------------------------------------------- #
-# Internal helpers                                                             #
-# --------------------------------------------------------------------------- #
-
-
-class _LKBallSetupUnavailable(Exception):
-    """Raised when palette-level metadata needed for the full lk-ball path
-    is not attached to the current pose stack / parameter database.
-
-    Caught in :meth:`LKBallEnergyTerm.setup_for_pose_stack` to switch to
-    the parity-preserving fallback.
-    """
 
 
 __all__ = [

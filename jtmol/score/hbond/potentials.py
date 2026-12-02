@@ -3,7 +3,7 @@
 Port of ``tmol/score/hbond/potentials/potentials.hh``. Each function
 consumes 3-D coordinate arrays (leading batch axes preserved) plus a
 *packed* polynomial-spec vector of length 15
-``[c_a..c_k, x_lo, x_hi, y_lo, y_hi]`` — see :mod:`params` for the
+``[c_a..c_k, x_lo, x_hi, y_lo, y_hi]`` - see :mod:`params` for the
 convention and :class:`HBondPolynomials` for the full table.
 
 The top-level entry point is :func:`hbond_pair_V`, which takes five
@@ -13,8 +13,8 @@ All helpers are pure and ``jit`` / ``vmap`` / ``grad`` friendly.
 
 from __future__ import annotations
 
+import jax
 import jax.numpy as jnp
-import jax.scipy.special as jss
 
 from jtmol.score.common import (
     bound_poly,
@@ -23,6 +23,8 @@ from jtmol.score.common import (
     distance,
     pt_interior_angle,
 )
+from jtmol.score.common.geom import _components, _sub
+from jtmol.score.common.take import settled
 from jtmol.score.hbond.params import (
     HYBRIDIZATION_RING,
     HYBRIDIZATION_SP2,
@@ -40,16 +42,16 @@ def _eval_packed_poly(x, poly):
     ``poly = concatenate([coeffs(11), x_range(2), y_bound(2)])``.
 
     If every slot is zero (the sentinel for "no pair parameters for
-    this (donor_type, acceptor_type)"), we return 0 so the parameterless
-    pair simply contributes nothing.
+    this (donor_type, acceptor_type)"), the result is 0, so the parameterless
+    pair contributes nothing.
 
-    The polynomial is evaluated at the precision of ``poly`` — upstream
+    The polynomial is evaluated at the precision of ``poly`` - upstream
     stores coefficients in ``double`` (``bound_poly<11, double>``) and
-    promotes ``x`` to double inside the evaluation. We mirror that by
-    casting ``x`` to the dtype of ``poly`` (f64 per ``params.py``) so
-    coefficient precision isn't lost. Skipping this cast caused a ~0.45
-    kcal/mol drift on 1ubq — a degree-10 polynomial fit to ~10-digit
-    YAML coefficients loses significant tail terms at f32.
+    promotes ``x`` to double inside the evaluation. Here ``x`` is cast
+    to the dtype of ``poly`` (f64 per ``params.py``) so that coefficient
+    precision isn't lost. Without the cast the energy of 1ubq drifts by
+    ~0.45 kcal/mol - a degree-10 polynomial fit to ~10-digit YAML
+    coefficients loses significant tail terms at f32.
     """
     coeffs = poly[..., :11]
     xrange = poly[..., 11:13]
@@ -70,24 +72,22 @@ def _eval_packed_poly(x, poly):
 def AH_dist_V(A, H, poly):
     """A-H distance polynomial. ``A, H: [..., 3]``, ``poly: [..., 15]``."""
     d = distance(A, H)
-    return _eval_packed_poly(d, poly)
+    return _eval_packed_poly(settled(d), poly)
 
 
 def AHD_angle_V(A, H, D, poly):
     """AHD angle polynomial (in angle space, not cos, matching the
     ``pt_interior_angle`` usage in ``potentials.hh``)."""
     ang = pt_interior_angle(A, H, D)
-    return _eval_packed_poly(ang, poly)
+    return _eval_packed_poly(settled(ang), poly)
 
 
 def _BAH_base(B, A, H, poly):
     """cos(BAH) polynomial evaluated at the cosine of the interior
     angle between the vectors ``AH`` and ``AB``. Used as the core of
     the sp2 / ring / sp3 BAH forms."""
-    AH = H - A
-    BA = A - B
-    cos_t = cos_interior_angle(AH, BA)
-    return _eval_packed_poly(cos_t, poly)
+    cos_t = cos_interior_angle(_sub(H, A), _sub(A, B))
+    return _eval_packed_poly(settled(cos_t), poly)
 
 
 def BAH_angle_V(B, B0, A, H, hybridization, poly, sp3_fade):
@@ -98,28 +98,25 @@ def BAH_angle_V(B, B0, A, H, hybridization, poly, sp3_fade):
     * ``sp3``: log-sum-exp of evaluations against B and B0 with
       temperature ``sp3_fade`` (soft-max fade in the upstream).
 
-    The branching is done with ``jnp.where``, so all three branches are
-    computed for every element but only the one matching
-    ``hybridization`` contributes. This keeps the function ``jit`` /
-    ``vmap`` friendly — hybridization can be a traced array.
+    The branching is done with ``jnp.where``, so hybridization can be a
+    traced array. The base the first evaluation uses is selected, not its
+    result, so every element evaluates the polynomial twice.
     """
-    # sp2 branch
-    v_sp2 = _BAH_base(B, A, H, poly)
-
-    # ring branch (evaluate with midpoint base)
-    Bm = 0.5 * (B + B0)
-    v_ring = _BAH_base(Bm, A, H, poly)
-
-    # sp3 branch (soft-max fade between evaluations against B and B0)
-    v_b = _BAH_base(B, A, H, poly)
+    ring = hybridization == HYBRIDIZATION_RING
+    b, b0 = _components(B), _components(B0)
+    base = tuple(jnp.where(ring, 0.5 * (p + q), p) for p, q in zip(b, b0))
+    v_b = _BAH_base(base, A, H, poly)
     v_b0 = _BAH_base(B0, A, H, poly)
-    # log( exp(a*f) + exp(b*f) ) / f  == logsumexp along stacked axis
-    stacked = jnp.stack([v_b * sp3_fade, v_b0 * sp3_fade], axis=-1)
-    v_sp3 = jss.logsumexp(stacked, axis=-1) / sp3_fade
+    # sp3 branch (soft-max fade between evaluations against B and B0)
+    # log(exp(a * f) + exp(b * f)) / f, as jax.scipy.special.logsumexp
+    # computes it, with the two terms written out: a reduction over a
+    # stacked axis of two ends the kernel an accelerator compiles it into.
+    a, b = v_b * sp3_fade, v_b0 * sp3_fade
+    top = jnp.maximum(a, b)
+    top = jax.lax.stop_gradient(jnp.where(jnp.isfinite(top), top, 0.0))
+    v_sp3 = (jnp.log(jnp.exp(a - top) + jnp.exp(b - top)) + top) / sp3_fade
 
-    val = jnp.where(hybridization == HYBRIDIZATION_SP2, v_sp2, v_sp3)
-    val = jnp.where(hybridization == HYBRIDIZATION_RING, v_ring, val)
-    return val
+    return jnp.where(ring | (hybridization == HYBRIDIZATION_SP2), v_b, v_sp3)
 
 
 def _sp2chi_energy(ang, chi, d, m, l):
@@ -138,7 +135,7 @@ def _sp2chi_energy(ang, chi, d, m, l):
     l:
         ``hb_sp2_outer_width``.
 
-    See :func:`sp2chi_energy_V` in the C++ reference — this is a
+    See :func:`sp2chi_energy_V` in the C++ reference - this is a
     branch-free ``jnp.where`` rewrite.
     """
     pi = jnp.pi
@@ -151,7 +148,7 @@ def _sp2chi_energy(ang, chi, d, m, l):
 
     # Region 2: pi*(2/3 - l) <= ang <= 2*pi/3. The outer-rise cosine
     # expects ``(2*pi/3 - ang) / l`` to span [0, pi] across this
-    # interval, i.e. the region width is ``pi*l`` not ``l`` — matching
+    # interval, i.e. the region width is ``pi*l`` not ``l`` - matching
     # the upstream boundary ``pi * (2.0 / 3.0 - l)`` in
     # ``potentials.hh::sp2chi_energy_V``.
     outer_rise = jnp.cos(pi - (2.0 * pi / 3.0 - ang) / l)
@@ -160,7 +157,7 @@ def _sp2chi_energy(ang, chi, d, m, l):
     E2 = H * F2 + (1.0 - H) * G2
 
     # Region 3 (default): ang < pi*(2/3 - l). Upstream boundary is
-    # ``pi * (2.0 / 3.0 - l)`` — note the leading factor of pi.
+    # ``pi * (2.0 / 3.0 - l)`` - note the leading factor of pi.
     E3 = m - 0.5
 
     E = jnp.where(ang > 2.0 * pi / 3.0, E1, E2)
@@ -171,11 +168,11 @@ def _sp2chi_energy(ang, chi, d, m, l):
 def chi_angle_V(D, H, A, B, B0, hybridization, global_params):
     """sp2 chi penalty on the BAH angle + B0-B-A-H dihedral.
 
-    Returns 0 for non-sp2 acceptors (matches the C++ behaviour — sp3
+    Returns 0 for non-sp2 acceptors (matches the C++ behaviour - sp3
     and ring hybridizations have no chi term).
     """
-    BAH = pt_interior_angle(B, A, H)
-    B0BAH = dihedral_angle(B0, B, A, H)
+    BAH = settled(pt_interior_angle(B, A, H))
+    B0BAH = settled(dihedral_angle(B0, B, A, H))
     E_sp2 = _sp2chi_energy(
         BAH,
         B0BAH,
@@ -212,7 +209,11 @@ def _fade_near_zero(E):
 
 
 def hbond_pair_V(
-    D, H, A, B, B0,
+    D,
+    H,
+    A,
+    B,
+    B0,
     hybridization,
     pair_weight,
     AHdist_poly,
@@ -222,7 +223,8 @@ def hbond_pair_V(
 ):
     """Full hbond pair energy.
 
-    ``D, H, A, B, B0`` are ``[..., 3]`` coordinate arrays. The remaining
+    ``D, H, A, B, B0`` are ``[..., 3]`` coordinate arrays, or tuples of
+    their three components ``[...]``. The remaining
     arguments are scalar / ``[..., 15]`` polynomial specs paired with
     the (donor_type, acceptor_type) of the leading batch index.
 
@@ -235,8 +237,12 @@ def hbond_pair_V(
     e_ah = AH_dist_V(A, H, AHdist_poly)
     e_ahd = AHD_angle_V(A, H, D, cosAHD_poly)
     e_bah = BAH_angle_V(
-        B, B0, A, H,
-        hybridization, cosBAH_poly,
+        B,
+        B0,
+        A,
+        H,
+        hybridization,
+        cosBAH_poly,
         global_params.hb_sp3_softmax_fade,
     )
     e_chi = chi_angle_V(D, H, A, B, B0, hybridization, global_params)

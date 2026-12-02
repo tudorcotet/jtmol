@@ -1,166 +1,128 @@
-"""Constraint-building helpers.
+"""Helpers that attach constraints to a pose stack.
 
-Upstream reference: :mod:`tmol.score.constraint.utility`. The torch
-version offers two helpers:
-
-* ``constrain_all_ca`` -- tether every CA to its current coordinate.
-* ``create_mainchain_coordinate_constraints`` -- tether every mainchain
-  atom (N, CA, C for canonical residues) to its current coordinate. This
-  is what ``FastRelax`` uses when it wants to freeze the backbone and
-  only repack / minimise sidechains.
-
-This port focuses on the FastRelax use case: given a
-:class:`~jtmol.pose.pose_stack.PoseStack`, walk the palette to find
-each residue's mainchain atom indices, gather the current coordinates,
-and pack everything into a :class:`ConstraintSet`.
-
-Because the JAX port of :class:`PackedBlockTypes` does not precompute a
-``mainchain_atom_indices`` attribute (the upstream field), we recover
-the indices from the per-block-type ``atom_names`` tuple. The default
-mainchain atoms for the canonical amino acids are ``N``, ``CA``, ``C``;
-an optional ``atom_names`` argument lets callers pick a different set
-(e.g. include ``O`` or restrict to ``CA`` only). This keeps the helper
-self-contained -- no mutation of the packed block types, no hidden
-side-effects.
-
-All heavy lifting runs once on CPU / numpy (the lookup is
-conformation-independent and happens outside the jit boundary). Only
-the final coordinate gather sits on a JAX array, which keeps the
-resulting :class:`ConstraintSet` a proper pytree.
+Port of ``tmol/score/constraint/_utility.py``.
 """
 
 from __future__ import annotations
 
-from typing import Any, Sequence
+from typing import Any
 
-import jax.numpy as jnp
 import numpy as np
 
-from jtmol.score.constraint.constraint_energy_term import ConstraintSet
+from jtmol.pose.constraint_set import ConstraintSet
+from jtmol.score.constraint.constraint_energy_term import ConstraintEnergyTerm
 
 
-# Default mainchain atom names for the canonical 20 amino acids.
-# Matches the ``properties.polymer.mainchain_atoms`` set used upstream.
-_DEFAULT_MAINCHAIN_ATOMS: tuple[str, ...] = ("N", "CA", "C")
+def _ca_atoms(pose_stack: Any, pose: int, blocks) -> np.ndarray:
+    """``[block, CA atom index]`` rows for the blocks that have a CA atom."""
+    rows = [
+        (block, pose_stack.block_type(pose, block).atom_to_idx["CA"])
+        for block in blocks
+        if "CA" in pose_stack.block_type(pose, block).atom_to_idx
+    ]
+    return np.asarray(rows, dtype=np.int32).reshape(-1, 2)
 
 
-def _mainchain_indices_per_block_type(
-    pbt: Any,
-    atom_names: Sequence[str],
-) -> list[list[int]]:
-    """Return, for each block type, the local atom indices of the
-    requested mainchain atoms (in the order given by ``atom_names``).
+def _with_constraints(pose_stack: Any, fn, atoms, params) -> Any:
+    constraint_set = pose_stack.constraint_set
+    if constraint_set is None:
+        constraint_set = ConstraintSet.create_empty(pose_stack.n_poses)
+    return pose_stack.replace(constraint_set=constraint_set.add_constraints(fn, atoms, params))
 
-    Any requested atom that does not exist on a given block type is
-    silently skipped -- non-polymeric residues with no backbone will
-    simply contribute zero constraints. The returned lists are Python
-    objects (one list per block type) because per-block-type sizes vary
-    and the downstream caller flattens them anyway.
+
+def constrain_closest_interchain_ca_pair(
+    pose_stack: Any, chain_a: str, chain_b: str, *, std_dev: float = 0.5
+) -> Any:
+    """Restrain the closest CA-CA pair between two chains to its current distance.
+
+    For each pose, finds the residue of ``chain_a`` and the residue of
+    ``chain_b`` whose CA atoms are closest and adds a harmonic distance
+    constraint at their current distance. Chains are named by
+    ``pose_stack.pdb_info.chain_labels``.
+
+    Raises ValueError for a pose where either chain has no residue with a CA.
     """
-    per_type: list[list[int]] = []
-    for names in pbt.atom_names:
-        # ``names`` is a tuple padded to ``max_n_atoms`` with "" -- empty
-        # strings cannot match a real atom name so the ``index`` lookup
-        # below is safe.
-        wanted: list[int] = []
-        for nm in atom_names:
-            try:
-                wanted.append(names.index(nm))
-            except ValueError:
-                # This block type lacks this mainchain atom (e.g. a
-                # non-polymeric ligand); skip it.
-                continue
-        per_type.append(wanted)
-    return per_type
+    coords = np.asarray(pose_stack.coords)
+    offset = np.asarray(pose_stack.block_coord_offset)
+    real = np.asarray(pose_stack.block_type_ind) >= 0
+    atoms = np.zeros((pose_stack.n_poses, 2, 3), dtype=np.int32)
+    params = np.zeros((pose_stack.n_poses, 2), dtype=np.float32)
+    for pose in range(pose_stack.n_poses):
+        labels = list(pose_stack.pdb_info.chain_labels[pose])
+        ca_a, ca_b = (
+            _ca_atoms(
+                pose_stack,
+                pose,
+                [b for b, label in enumerate(labels) if label == chain and real[pose, b]],
+            )
+            for chain in (chain_a, chain_b)
+        )
+        if not len(ca_a) or not len(ca_b):
+            raise ValueError(
+                f"pose {pose}: chain {chain_a!r} or {chain_b!r} has no residue with a CA atom"
+            )
+        xyz_a = coords[pose, offset[pose, ca_a[:, 0]] + ca_a[:, 1]]
+        xyz_b = coords[pose, offset[pose, ca_b[:, 0]] + ca_b[:, 1]]
+        distance = np.linalg.norm(xyz_a[:, None] - xyz_b[None], axis=-1)
+        i, j = np.unravel_index(np.argmin(distance), distance.shape)
+        atoms[pose, 0] = (pose, *ca_a[i])
+        atoms[pose, 1] = (pose, *ca_b[j])
+        params[pose] = (distance[i, j], std_dev)
+    return _with_constraints(pose_stack, ConstraintEnergyTerm.harmonic, atoms, params)
 
 
-def create_mainchain_coordinate_constraints(
-    ps: Any,
-    k: float = 1.0,
-    tol: float = 0.0,
-    atom_names: Sequence[str] = _DEFAULT_MAINCHAIN_ATOMS,
-) -> ConstraintSet:
-    """Build a :class:`ConstraintSet` tethering all mainchain atoms
-    back to their current positions.
-
-    This is the FastRelax "freeze backbone" restraint: every N, CA, and
-    C atom in every real block of every pose gets an individual harmonic
-    coordinate constraint pointing at its current coordinate.
-
-    Parameters
-    ----------
-    ps
-        :class:`~jtmol.pose.pose_stack.PoseStack`. Read-only; the
-        returned :class:`ConstraintSet` closes over a *copy* of the
-        relevant coordinates.
-    k
-        Spring constant ``k`` for every constraint. Default ``1.0`` --
-        FastRelax tunes this across its ramps.
-    tol
-        Flat-bottom tolerance (Angstroms). Default ``0.0`` gives a pure
-        harmonic. Nonzero values let the backbone wiggle freely within
-        ``tol`` Angstroms of its starting point.
-    atom_names
-        Names of the mainchain atoms to restrain. Defaults to
-        ``("N", "CA", "C")`` to match upstream FastRelax.
-
-    Returns
-    -------
-    ConstraintSet
-        Pytree ready to be passed to
-        :meth:`ConstraintEnergyTerm.setup_for_pose_stack`.
-    """
-    pbt = ps.packed_block_types
-
-    # Per-block-type local atom indices for each requested mainchain atom.
-    mc_per_type = _mainchain_indices_per_block_type(pbt, atom_names)
-
-    # Move the arrays we need onto numpy for the (static) bookkeeping
-    # loop. These are small and conformation-independent, so numpy is
-    # cheaper than repeated ``jnp`` gathers.
-    block_type_ind = np.asarray(ps.block_type_ind)  # int32[P, B]
-    block_coord_offset = np.asarray(ps.block_coord_offset)  # int32[P, B]
-    coords_np = np.asarray(ps.coords)  # float32[P, N, 3]
-
-    n_poses, max_n_blocks = block_type_ind.shape
-
-    pose_inds: list[int] = []
-    atom_inds: list[int] = []  # flat per-pose atom index
-    target_xyz: list[np.ndarray] = []
-
-    for p in range(n_poses):
-        for b in range(max_n_blocks):
-            bt = int(block_type_ind[p, b])
-            if bt < 0:
-                continue  # padding / sentinel block
-            off = int(block_coord_offset[p, b])
-            for local_atom in mc_per_type[bt]:
-                flat = off + local_atom
-                pose_inds.append(p)
-                atom_inds.append(flat)
-                target_xyz.append(coords_np[p, flat])
-
-    n_constraints = len(pose_inds)
-
-    if n_constraints == 0:
-        return ConstraintSet.empty()
-
-    atom_indices_np = np.stack(
-        [np.asarray(pose_inds, dtype=np.int32),
-         np.asarray(atom_inds, dtype=np.int32)],
-        axis=1,
-    )  # [n_constraints, 2]
-
-    target_np = np.stack(target_xyz, axis=0).astype(np.float32)
-    k_np = np.full((n_constraints,), float(k), dtype=np.float32)
-    tol_np = np.full((n_constraints,), float(tol), dtype=np.float32)
-
-    return ConstraintSet(
-        target_coords=jnp.asarray(target_np),
-        atom_indices=jnp.asarray(atom_indices_np),
-        k=jnp.asarray(k_np),
-        tol=jnp.asarray(tol_np),
+def constrain_all_ca(pose_stack: Any) -> Any:
+    """Tether every CA atom to its current position, standard deviation 0.5 A."""
+    coords = np.asarray(pose_stack.coords)
+    offset = np.asarray(pose_stack.block_coord_offset)
+    real = np.asarray(pose_stack.block_type_ind) >= 0
+    atoms = np.concatenate(
+        [
+            np.insert(_ca_atoms(pose_stack, pose, np.nonzero(real[pose])[0]), 0, pose, axis=1)
+            for pose in range(pose_stack.n_poses)
+        ]
+    )
+    params = np.zeros((len(atoms), 5), dtype=np.float32)
+    params[:, 1:4] = coords[atoms[:, 0], offset[atoms[:, 0], atoms[:, 1]] + atoms[:, 2]]
+    params[:, 4] = 0.5
+    return _with_constraints(
+        pose_stack, ConstraintEnergyTerm.harmonic_coordinate, atoms[:, None, :], params
     )
 
 
-__all__ = ["create_mainchain_coordinate_constraints"]
+def create_mainchain_coordinate_constraints(pose_stack: Any) -> Any:
+    """Tether every declared polymer mainchain atom to its current position.
+
+    Adds one ``harmonic_coordinate`` constraint per atom with a standard
+    deviation of 0.5 A, the value Rosetta's FastRelax uses, and returns the
+    pose stack carrying the extended constraint set.
+    """
+    pbt = pose_stack.packed_block_types
+    mainchain = [
+        [bt.atom_to_idx[name] for name in bt.properties.polymer.mainchain_atoms or ()]
+        for bt in pbt.active_block_types
+    ]
+    block_type_ind = np.asarray(pose_stack.block_type_ind)
+    offset = np.asarray(pose_stack.block_coord_offset)
+    coords = np.asarray(pose_stack.coords)
+
+    atoms = [
+        (pose, block, atom)
+        for pose, block in zip(*np.nonzero(block_type_ind >= 0))
+        for atom in mainchain[block_type_ind[pose, block]]
+    ]
+    atoms = np.asarray(atoms, dtype=np.int32).reshape(-1, 3)
+    params = np.zeros((len(atoms), 5), dtype=np.float32)
+    params[:, 1:4] = coords[atoms[:, 0], offset[atoms[:, 0], atoms[:, 1]] + atoms[:, 2]]
+    params[:, 4] = 0.5
+
+    return _with_constraints(
+        pose_stack, ConstraintEnergyTerm.harmonic_coordinate, atoms[:, None, :], params
+    )
+
+
+__all__ = [
+    "constrain_all_ca",
+    "constrain_closest_interchain_ca_pair",
+    "create_mainchain_coordinate_constraints",
+]

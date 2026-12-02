@@ -7,7 +7,7 @@ Upstream reference: :mod:`tmol.score.ljlk.params` and the C++
 The C++ side defines three overlapping structs (``LJTypeParams``,
 ``LKTypeParams``, ``LJLKTypeParams``) that all carry the five numeric
 parameters plus four H-bond flags. The JAX port merges them into a
-single :class:`LJTypeParams` dataclass — JAX broadcasts cleanly so the
+single :class:`LJTypeParams` dataclass - JAX broadcasts cleanly so the
 split into "LJ" / "LK" sub-params adds no value here. The container is
 registered as a pytree so it flows through ``jit``/``vmap``.
 
@@ -68,6 +68,11 @@ class LJTypeParams:
         LK desolvation free energy (kcal/mol).
     lk_lambda
         LK Gaussian width parameter.
+    is_carbon_lk
+        True for the carbon atom types Rosetta flattens LK desolvation
+        for in carbon-carbon pairs (``CH1``, ``CH2``, ``CH3``, ``Caro``).
+        ``d_min`` is 4.2 A for C-C pairs, as in tmol 1.0.0. See
+        :func:`jtmol.score.ljlk.potentials.lk_isotropic_pair`.
     """
 
     lj_radius: jax.Array
@@ -79,14 +84,13 @@ class LJTypeParams:
     lk_volume: jax.Array
     lk_dgfree: jax.Array
     lk_lambda: jax.Array
+    is_carbon_lk: jax.Array
 
     # ------------------------------------------------------------------ #
     # Constructors                                                       #
     # ------------------------------------------------------------------ #
     @classmethod
-    def from_database(
-        cls, ljlk_db: Any, chem_db: Any
-    ) -> "LJTypeParams":
+    def from_database(cls, ljlk_db: Any, chem_db: Any) -> "LJTypeParams":
         """Build packed per-atom-type parameters indexed against
         ``chem_db.atom_types``.
 
@@ -112,12 +116,17 @@ class LJTypeParams:
         is_acceptor = np.zeros(n, dtype=np.bool_)
         is_hydroxyl = np.zeros(n, dtype=np.bool_)
         is_polarh = np.zeros(n, dtype=np.bool_)
+        # Rosetta flattens LK desolvation for these carbon types in C-C
+        # pairs (upstream tmol #393): atom_type in {CH1, CH2, CH3, Caro}.
+        _CARBON_LK = {"CH1", "CH2", "CH3", "Caro"}
+        is_carbon_lk = np.zeros(n, dtype=np.bool_)
 
         for i, at in enumerate(chem_db.atom_types):
             is_donor[i] = bool(at.is_donor)
             is_acceptor[i] = bool(at.is_acceptor)
             is_hydroxyl[i] = bool(at.is_hydroxyl)
             is_polarh[i] = bool(at.is_polarh)
+            is_carbon_lk[i] = at.name in _CARBON_LK
             lj = lj_by_name.get(at.name)
             if lj is not None:
                 lj_radius[i] = lj.lj_radius
@@ -127,15 +136,16 @@ class LJTypeParams:
                 lk_lambda[i] = lj.lk_lambda
 
         return cls(
-            lj_radius=jnp.asarray(lj_radius),
-            lj_wdepth=jnp.asarray(lj_wdepth),
-            is_donor=jnp.asarray(is_donor),
-            is_acceptor=jnp.asarray(is_acceptor),
-            is_hydroxyl=jnp.asarray(is_hydroxyl),
-            is_polarh=jnp.asarray(is_polarh),
-            lk_volume=jnp.asarray(lk_volume),
-            lk_dgfree=jnp.asarray(lk_dgfree),
-            lk_lambda=jnp.asarray(lk_lambda),
+            lj_radius=as_jnp(lj_radius),
+            lj_wdepth=as_jnp(lj_wdepth),
+            is_donor=as_jnp(is_donor),
+            is_acceptor=as_jnp(is_acceptor),
+            is_hydroxyl=as_jnp(is_hydroxyl),
+            is_polarh=as_jnp(is_polarh),
+            lk_volume=as_jnp(lk_volume),
+            lk_dgfree=as_jnp(lk_dgfree),
+            lk_lambda=as_jnp(lk_lambda),
+            is_carbon_lk=as_jnp(is_carbon_lk),
         )
 
     # ------------------------------------------------------------------ #
@@ -160,6 +170,7 @@ class LJTypeParams:
             lk_volume=self.lk_volume[safe],
             lk_dgfree=self.lk_dgfree[safe],
             lk_lambda=self.lk_lambda[safe],
+            is_carbon_lk=self.is_carbon_lk[safe],
         )
 
 
@@ -183,17 +194,17 @@ class LJLKGlobal:
     lj_dlin_sigma_factor: jax.Array
 
     @classmethod
-    def from_database(cls, ljlk_db: Any) -> "LJLKGlobal":
+    def from_database(cls, ljlk_db: Any, soft_rep: bool = False) -> "LJLKGlobal":
+        """``soft_rep`` selects the soft repulsive wall's crossover factor."""
         gp = ljlk_db.global_parameters
         return cls(
             lj_hbond_dis=as_jnp(gp.lj_hbond_dis, dtype=jnp.float32),
-            lj_hbond_OH_donor_dis=as_jnp(
-                gp.lj_hbond_OH_donor_dis, dtype=jnp.float32
-            ),
+            lj_hbond_OH_donor_dis=as_jnp(gp.lj_hbond_OH_donor_dis, dtype=jnp.float32),
             lj_hbond_hdis=as_jnp(gp.lj_hbond_hdis, dtype=jnp.float32),
             max_dis=as_jnp(gp.max_dis, dtype=jnp.float32),
             lj_dlin_sigma_factor=as_jnp(
-                gp.lj_dlin_sigma_factor, dtype=jnp.float32
+                gp.lj_dlin_sigma_factor_soft if soft_rep else gp.lj_dlin_sigma_factor,
+                dtype=jnp.float32,
             ),
         )
 

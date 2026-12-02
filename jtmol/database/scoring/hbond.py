@@ -1,10 +1,8 @@
 """Hydrogen-bond parameter database.
 
-Port of :mod:`tmol.database.scoring.hbond`. Upstream used a pandas
-``DataFrame`` to provide an indexed donor/acceptor-type mapper; we
-instead expose two plain Python dicts (``don_type_map`` /
-``acc_type_map``) which is what the downstream code actually needs and
-which are trivially JIT-friendly (static aux data).
+Port of :mod:`tmol.database.scoring.hbond`. Upstream indexes donor and
+acceptor types through a pandas ``DataFrame``; here they are two plain
+dicts, ``don_type_map`` and ``acc_type_map``, held as static data.
 """
 
 from __future__ import annotations
@@ -12,7 +10,8 @@ from __future__ import annotations
 from typing import Dict, Tuple
 
 import attr
-import yaml
+
+from jtmol.database.chemical import load_yaml
 
 from ._structure import structure
 
@@ -59,17 +58,18 @@ class PolynomialParameters:
     min_val: float
     max_val: float
     degree: int
-    c_a: float
-    c_b: float
-    c_c: float
-    c_d: float
-    c_e: float
-    c_f: float
-    c_g: float
-    c_h: float
-    c_i: float
-    c_j: float
-    c_k: float
+    # The polynomial value is sum over N of c_N * x**N.
+    c_0: float = 0.0
+    c_1: float = 0.0
+    c_2: float = 0.0
+    c_3: float = 0.0
+    c_4: float = 0.0
+    c_5: float = 0.0
+    c_6: float = 0.0
+    c_7: float = 0.0
+    c_8: float = 0.0
+    c_9: float = 0.0
+    c_10: float = 0.0
 
 
 @attr.s(auto_attribs=True, slots=True, frozen=True)
@@ -108,9 +108,7 @@ class HBondDatabase:
 
     @classmethod
     def from_file(cls, path: str) -> "HBondDatabase":
-        with open(path, "r") as infile:
-            raw = yaml.safe_load(infile)
-        rawdb = structure(raw, _HBondDatabaseRaw)
+        rawdb = structure(load_yaml(path), _HBondDatabaseRaw)
         return cls(
             global_parameters=rawdb.global_parameters,
             donor_atom_types=rawdb.donor_atom_types,
@@ -124,7 +122,7 @@ class HBondDatabase:
         )
 
 
-# Aliases consistent with the task spec.
+# Aliases under the shorter names.
 GlobalParams = HBondGlobalParams
 
 

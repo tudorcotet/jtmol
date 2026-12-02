@@ -3,11 +3,11 @@
 Pure-JAX port of ``tmol/score/ljlk``. The top-level C++ references this
 port is faithful to are:
 
-* ``tmol/score/ljlk/potentials/lj.hh`` — shifted + faded Lennard-Jones
+* ``tmol/score/ljlk/potentials/lj.hh`` - shifted + faded Lennard-Jones
   split into an attractive / repulsive pair.
-* ``tmol/score/ljlk/potentials/lk_isotropic.hh`` — isotropic Lazaridis-
+* ``tmol/score/ljlk/potentials/lk_isotropic.hh`` - isotropic Lazaridis-
   Karplus desolvation, symmetrised over (i->j, j->i).
-* ``tmol/score/ljlk/potentials/common.hh`` — shared ``lj_sigma`` and
+* ``tmol/score/ljlk/potentials/common.hh`` - shared ``lj_sigma`` and
   ``connectivity_weight`` helpers.
 
 This package exposes three things:

@@ -177,11 +177,10 @@ class KinForest:
 @pytree_dataclass
 @attrs.define(frozen=True, slots=False)
 class KinForestScanData:
-    """Segmented-scan description for one direction of KinForest traversal."""
+    """Generation-major node order for the forward KinForest scan."""
 
     nodes: Array  # int32[N]
-    scans: Array  # int32[N]
-    gens: Array  # int32[M]
+    gens: Array  # int32[n_gens + 1]: start of each generation in nodes
 
 
 @pytree_dataclass
@@ -192,13 +191,11 @@ class KinematicModuleData:
 
     forest: KinForest
     scan_data_fw: KinForestScanData
-    scan_data_bw: KinForestScanData
 
-    # Extra tensors describing the fold forest in its entirety.
-    block_in_and_first_out: Array  # int32[n_poses, n_blocks]
-    keep_atom_fixed: Array  # bool[n_poses, n_atoms]
-    pose_stack_atom_for_jump: Array  # int32[n_poses, max_n_jumps, 2]
-    pose_stack_atom_for_root_jump: Array  # int32[n_poses, 2]
+    # Bookkeeping that ties the forest back to the fold forest.
+    keep_atom_fixed: Array  # bool[n_nodes, 9]: DOFs that duplicate a jump's
+    pose_stack_atom_for_jump: Array  # int32[n_poses, max_n_jumps, 2]: block, atom
+    pose_stack_atom_for_root_jump: Array  # int32[n_poses, max_n_blocks]: atom
 
 
 # ---------------------------------------------------------------------------

@@ -2,33 +2,26 @@
 name = "jtmol"
 description = "Pure-JAX port of tmol (Rosetta beta_nov2016_cart energy function)."
 readme = "README.md"
-license = {text = "Apache-2.0"}
-requires-python = ">=3.10"
+license = {text = "BSD-3-Clause"}
+requires-python = ">=3.11"
 version = "0.1.0"
 
 dependencies = [
-    "jax>=0.4.30",
-    "jaxlib>=0.4.30",
+    "jax>=0.10.2",
+    "jaxlib>=0.10.2",
     "numpy>=1.24",
     "scipy>=1.11",
     "attrs>=21.0",
     "pyyaml>=6.0",
     "networkx>=3.0",
-    "pandas>=2.0",
-    "biotite>=0.41.0",
-    "typing_extensions>=4.0",
+    "biotite>=0.41.0,<2",
 ]
 
 [project.optional-dependencies]
-dev = ["pytest>=8.0", "optax>=0.2.0"]
-# RDKit is only needed for the (deferred) on-the-fly ligand atom-typing
-# path; pre-baked .tmol params files are RDKit-free.
-ligand = ["rdkit>=2024.0"]
-# ``torch`` is only needed to regenerate the ``.npz`` scoring tables via
-# ``scripts/convert_binary_tables.py`` (or to read the legacy
-# ``rama.zip`` / ``omega_bbdep.zip`` / ``dunbrack.bin`` directly).
-# Normal usage of jtmol does not require torch.
-torch-convert = ["torch>=2.0"]
+dev = ["pytest>=8.0"]
+# RDKit and Open Babel prepare ligands and modified residues. Reading a
+# .tmol params file needs neither.
+ligand = ["rdkit>=2024.0", "openbabel-wheel>=3.1.1.23"]
 
 [build-system]
 requires = ["setuptools>=64", "wheel"]
@@ -40,7 +33,24 @@ include = ["jtmol*"]
 [tool.setuptools.package-data]
 jtmol = [
     "database/**/*.yaml",
-    "database/**/*.bin",
-    "database/**/*.zip",
+    "database/**/*.sfxn",
     "database/**/*.npz",
+    "extern/dimorphite_dl/*.smarts",
+    "extern/dimorphite_dl/LICENSE",
+    "extern/pysmiles/LICENSE",
 ]
+
+[tool.ruff]
+line-length = 100
+extend-exclude = ["jtmol/extern", "tmol", "*.md"]
+
+[tool.ruff.lint]
+select = ["E4", "E7", "E9", "F"]
+# E402: jax is configured before the imports that read its settings.
+# E731, E741: short lambdas and the index names of the formulas are kept.
+ignore = ["E402", "E731", "E741"]
+
+[tool.ruff.lint.per-file-ignores]
+# These delete a name to free memory after the lambdas that read it have run.
+"benchmarks/bench_batch_vs_tmol.py" = ["F821"]
+"examples/neighbor_list_benchmark.py" = ["F821"]

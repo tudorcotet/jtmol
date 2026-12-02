@@ -1,9 +1,10 @@
-"""Disulfide energy term — pure-JAX port of :mod:`tmol.score.disulfide`.
+"""Disulfide energy term - pure-JAX port of :mod:`tmol.score.disulfide`.
 
-For every pose, we identify the Cys residues (three-letter name ``CYS``),
-pull their CA / CB / SG atom coordinates from the flattened pose coord
-slab, and evaluate :func:`potentials.disulfide_pair_E` on every
-Cys-Cys pair whose SG-SG distance is under a 3.5 Å cutoff.
+For every pose, the term identifies the disulfide cysteines (the block types
+with a ``dslf`` connection, L or D), reads their CA / CB / SG atom coordinates
+from the flattened pose coord slab, and evaluates
+:func:`potentials.disulfide_pair_E` on every pair joined through their
+``dslf`` connections, whatever their distance, as upstream does.
 
 The term lives under a single :class:`~jtmol.score.score_types.ScoreType`
 (``disulfide``) and follows the :class:`~jtmol.score.energy_term.EnergyTerm`
@@ -26,18 +27,15 @@ from jtmol.score.disulfide.potentials import (
 )
 from jtmol.score.energy_term import EnergyTerm
 from jtmol.score.score_types import ScoreType
+from jtmol.types import as_jnp
 
-
-# Upstream uses a 3.5 Å SG-SG cutoff when scanning for disulfide-capable
-# cysteine pairs.
-_SS_CUTOFF_A = 3.5
 
 # Generic-position placeholder geometry (CA_i, CB_i, SG_i, SG_j, CB_j, CA_j)
 # substituted for invalid Cys-Cys pairs so the pair potential's angle /
 # dihedral gradients are finite on masked-out slots. No coincident atoms,
-# no collinear angle/dihedral triples, non-planar — the exact values are
+# no collinear angle/dihedral triples, non-planar - the exact values are
 # irrelevant because the energy of invalid pairs is masked to 0.
-_CANONICAL_CYSTINE = jnp.asarray(
+_CANONICAL_CYSTINE = np.asarray(
     [
         [0.0, 0.0, 0.0],  # CA_i
         [1.5, 0.0, 0.0],  # CB_i
@@ -56,36 +54,65 @@ class DisulfideEnergyTerm(EnergyTerm):
         return [ScoreType.disulfide]
 
     def _cached_params(self) -> dict[str, Any]:
-        """Cache the 26 disulfide global scalars converted to float32 jnp.
+        """The 26 disulfide global scalars as float32 jnp arrays.
 
-        They're pure-database constants; rebuilding the dict + ``jnp.asarray``
-        wrappers every setup took ~0.5 ms on 1UBQ (where there are no Cys
-        to score). One-time cached on the term instance.
+        Cached on the term because the scalars depend only on the database.
         """
         cached = getattr(self, "_params_cache", None)
         if cached is not None:
             return cached
         disulfide_db = self.param_db.scoring.disulfide
         params = _params_as_dict(disulfide_db.global_parameters)
-        params = {
-            k: jnp.asarray(v, dtype=jnp.float32) for k, v in params.items()
-        }
+        params = {k: as_jnp(np.asarray(v, dtype=np.float32)) for k, v in params.items()}
         self._params_cache = params
         return params
 
     # ------------------------------------------------------------------ #
     # Setup                                                              #
     # ------------------------------------------------------------------ #
-    def setup_for_pose_stack(
-        self, pose_stack: Any, pbt: Any = None
-    ) -> dict[str, Any]:
+    def block_type_tables(self, pbt: Any) -> tuple:
+        """Per block type of ``pbt``: the in-block indices of CA, CB and SG
+        (-1 unless it is a disulfide cysteine), the index of its ``dslf``
+        connection, and -1.0 for a D residue, else 1.0."""
+        # Per-block-type lookup: (ca, cb, sg) atom indices, or -1 if this
+        # block type is not a cysteine. The atom names 'CA', 'CB', 'SG'
+        # are the canonical Rosetta/tmol names for cysteine.
+        n_types = len(pbt.active_block_types)
+        bt_ca = np.full(n_types, -1, dtype=np.int32)
+        bt_cb = np.full(n_types, -1, dtype=np.int32)
+        bt_sg = np.full(n_types, -1, dtype=np.int32)
+        bt_dslf = np.full(n_types, -1, dtype=np.int32)
+        bt_mirror = np.array(
+            [
+                -1.0 if bt.properties.polymer.sidechain_chirality == "d" else 1.0
+                for bt in pbt.active_block_types
+            ],
+            dtype=np.float32,
+        )
+        for i, bt in enumerate(pbt.active_block_types):
+            # A disulfide cysteine, L or D, is the type with a dslf
+            # connection. A free or deprotonated cysteine is not scored,
+            # however close its sulfur lies to another.
+            bt_dslf[i] = getattr(bt, "connection_to_cidx", {}).get("dslf", -1)
+            if bt_dslf[i] < 0:
+                continue
+            a2i = getattr(bt, "atom_to_idx", None)
+            if a2i is None:
+                continue
+            if "CA" in a2i and "CB" in a2i and "SG" in a2i:
+                bt_ca[i] = int(a2i["CA"])
+                bt_cb[i] = int(a2i["CB"])
+                bt_sg[i] = int(a2i["SG"])
+        return bt_ca, bt_cb, bt_sg, bt_dslf, bt_mirror
+
+    def setup_for_pose_stack(self, pose_stack: Any, pbt: Any = None) -> dict[str, Any]:
         """Precompute per-pose CA / CB / SG atom indices for every Cys.
 
         The resulting state is a small fixed-shape dict of jax arrays:
 
         * ``ca_idx``, ``cb_idx``, ``sg_idx``:
-          ``int32[n_poses, max_n_cys]`` — pose-local flat atom indices.
-        * ``is_cys``: ``bool[n_poses, max_n_cys]`` — True for real
+          ``int32[n_poses, max_n_cys]`` - pose-local flat atom indices.
+        * ``is_cys``: ``bool[n_poses, max_n_cys]`` - True for real
           residues, False for padding slots.
         * ``params``: dict of the 26 disulfide globals as ``float32``
           scalars, loaded from :class:`DisulfideDatabase`.
@@ -97,23 +124,7 @@ class DisulfideEnergyTerm(EnergyTerm):
         block_coord_offset = np.asarray(pose_stack.block_coord_offset)
         n_poses, max_n_blocks = block_type_ind.shape
 
-        # Per-block-type lookup: (ca, cb, sg) atom indices, or -1 if this
-        # block type is not a cysteine. We use atom names 'CA', 'CB', 'SG'
-        # which are the canonical Rosetta/tmol names for cysteine.
-        n_types = len(pbt.active_block_types)
-        bt_ca = np.full(n_types, -1, dtype=np.int32)
-        bt_cb = np.full(n_types, -1, dtype=np.int32)
-        bt_sg = np.full(n_types, -1, dtype=np.int32)
-        for i, bt in enumerate(pbt.active_block_types):
-            if getattr(bt, "name3", None) != "CYS":
-                continue
-            a2i = getattr(bt, "atom_to_idx", None)
-            if a2i is None:
-                continue
-            if "CA" in a2i and "CB" in a2i and "SG" in a2i:
-                bt_ca[i] = int(a2i["CA"])
-                bt_cb[i] = int(a2i["CB"])
-                bt_sg[i] = int(a2i["SG"])
+        bt_ca, bt_cb, bt_sg, bt_dslf, bt_mirror = self.block_type_tables(pbt)
 
         # Gather per-block: is this a scorable cysteine?
         safe_bti = np.where(block_type_ind >= 0, block_type_ind, 0)
@@ -135,6 +146,11 @@ class DisulfideEnergyTerm(EnergyTerm):
         cb_idx = np.zeros((n_poses, max_n_cys), dtype=np.int32)
         sg_idx = np.zeros((n_poses, max_n_cys), dtype=np.int32)
         is_cys = np.zeros((n_poses, max_n_cys), dtype=bool)
+        # the sulfur each one's dslf connection is bonded to, as an atom
+        # index, so a subset of the cysteines keeps its meaning
+        partner_sg = np.full((n_poses, max_n_cys), -1, dtype=np.int32)
+        mirror = np.ones((n_poses, max_n_cys), dtype=np.float32)
+        irc = np.asarray(pose_stack.inter_residue_connections)
         for p in range(n_poses):
             blocks = np.nonzero(block_is_cys[p])[0]
             k = len(blocks)
@@ -142,17 +158,30 @@ class DisulfideEnergyTerm(EnergyTerm):
             cb_idx[p, :k] = flat_cb[p, blocks]
             sg_idx[p, :k] = flat_sg[p, blocks]
             is_cys[p, :k] = True
+            mirror[p, :k] = bt_mirror[block_type_ind[p, blocks]]
+            conn = bt_dslf[block_type_ind[p, blocks]]
+            other, other_conn = irc[p, blocks, conn].T
+            safe = np.maximum(other, 0)
+            bonded = (
+                (other >= 0)
+                & block_is_cys[p, safe]
+                & (other_conn == bt_dslf[block_type_ind[p, safe]])
+            )
+            partner_sg[p, :k] = np.where(bonded, flat_sg[p, safe], -1)
 
-        # Globals from the scoring DB (cached on the term instance — the
-        # ~26 scalars are pure-DB constants, and rebuilding the dict +
-        # jnp.asarray wrappers every setup was ~0.5 ms by itself).
+        # Globals from the scoring DB. Cached on the term because the scalars
+        # depend only on the database.
         params = self._cached_params()
 
+        # device_put, not jnp.asarray: the latter compiles a conversion for
+        # every new array shape, and the cysteine count differs per structure.
         return dict(
-            ca_idx=jnp.asarray(ca_idx),
-            cb_idx=jnp.asarray(cb_idx),
-            sg_idx=jnp.asarray(sg_idx),
-            is_cys=jnp.asarray(is_cys),
+            ca_idx=jax.device_put(ca_idx),
+            cb_idx=jax.device_put(cb_idx),
+            sg_idx=jax.device_put(sg_idx),
+            is_cys=jax.device_put(is_cys),
+            partner_sg=jax.device_put(partner_sg),
+            mirror=jax.device_put(mirror),
             params=params,
         )
 
@@ -165,9 +194,7 @@ class DisulfideEnergyTerm(EnergyTerm):
         term_state: dict[str, Any],
         coords_override: Optional[jax.Array] = None,
     ) -> dict[ScoreType, jax.Array]:
-        coords = (
-            coords_override if coords_override is not None else pose_stack.coords
-        )  # [P, A, 3]
+        coords = coords_override if coords_override is not None else pose_stack.coords  # [P, A, 3]
 
         ca_idx = term_state["ca_idx"]  # [P, C]
         cb_idx = term_state["cb_idx"]
@@ -189,22 +216,14 @@ class DisulfideEnergyTerm(EnergyTerm):
         cb_i, cb_j = cb[:, :, None, :], cb[:, None, :, :]
         sg_i, sg_j = sg[:, :, None, :], sg[:, None, :, :]
 
-        # Valid pairs: both are real Cys, upper-triangle only, SG-SG < cutoff.
-        # Safe norm (not jnp.linalg.norm): the i==j diagonal is the zero
-        # vector, where norm's Jacobian is 0/0 = NaN. Even though ss_dist
-        # only feeds the boolean ``< cutoff`` below, reverse-mode multiplies
-        # that NaN by a zero cotangent (NaN*0 = NaN) and leaks it into the
-        # coordinate gradient. The +eps under the sqrt keeps the gradient
-        # finite and does not change the cutoff test.
-        ss_dist = jnp.sqrt(jnp.sum((sg_i - sg_j) ** 2, axis=-1) + 1e-12)
-        triu = jnp.triu(
-            jnp.ones((ca_idx.shape[1], ca_idx.shape[1]), dtype=bool), k=1
-        )
+        # Valid pairs: both are real Cys, upper-triangle only, and bonded
+        # to each other, whatever their distance.
+        triu = jnp.triu(jnp.ones((ca_idx.shape[1], ca_idx.shape[1]), dtype=bool), k=1)
         valid = (
             is_cys[:, :, None]
             & is_cys[:, None, :]
             & triu
-            & (ss_dist < _SS_CUTOFF_A)
+            & (term_state["partner_sg"][:, :, None] == sg_idx[:, None, :])
         )
 
         # Substitute a CONSTANT non-degenerate geometry for all six atoms
@@ -232,8 +251,17 @@ class DisulfideEnergyTerm(EnergyTerm):
         cb_j_s = jnp.where(safe, cb_j, C[4])
         ca_j_s = jnp.where(safe, ca_j, C[5])
 
+        mirror = term_state["mirror"].astype(coords.dtype)
         pair_E = disulfide_pair_E(
-            ca_i_s, cb_i_s, sg_i_s, ca_j_s, cb_j_s, sg_j_s, params
+            ca_i_s,
+            cb_i_s,
+            sg_i_s,
+            ca_j_s,
+            cb_j_s,
+            sg_j_s,
+            params,
+            mirror_i=mirror[:, :, None],
+            mirror_j=mirror[:, None, :],
         )
         per_pose = jnp.sum(jnp.where(valid, pair_E, 0.0), axis=(1, 2))
         return {ScoreType.disulfide: per_pose.astype(jnp.float32)}

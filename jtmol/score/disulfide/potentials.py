@@ -4,12 +4,12 @@ The upstream tmol disulfide term (``tmol/score/disulfide/potentials/``)
 evaluates, for every Cys-Cys pair in chemical-bonding range, a weighted
 sum of four 1-D potentials:
 
-1. **S-S distance** — a skew-normal Weibull-like log-density of
+1. **S-S distance** - a skew-normal Weibull-like log-density of
    ``ssdist = |SG_i - SG_j|``.
-2. **CA-CB-S angle, each cysteine** — a von Mises at ``angle(CB, SG, SG')``.
-3. **CB-S-S-CB dihedral** — a mixture of two von Mises peaks at the
+2. **CA-CB-S angle, each cysteine** - a von Mises at ``angle(CB, SG, SG')``.
+3. **CB-S-S-CB dihedral** - a mixture of two von Mises peaks at the
    ``dihedral(CB_i, SG_i, SG_j, CB_j)`` angle.
-4. **CA-CB-S-S dihedral, each cysteine** — a mixture of three von Mises
+4. **CA-CB-S-S dihedral, each cysteine** - a mixture of three von Mises
    peaks at the ``dihedral(CA, CB, SG, SG')`` angle.
 
 All components and their weights come from the small global-parameter
@@ -20,16 +20,13 @@ the (traced) coordinates.
 
 The potentials are implemented with stable numerics: all mixture
 log-sum-exp steps add a ``MEST = exp(-20)`` floor before the outer
-log, matching the upstream C++ reference.
-
-Although the user-facing spec describes each component as "a polynomial",
-the Rosetta-derived fits in ``disulfide.yaml`` are Weibull / von Mises
-densities; we expose :func:`_polyval` as a thin re-export of
-``jnp.polyval`` for callers that wish to evaluate straight polynomials
-in the same idiom.
+log, matching the upstream C++ reference. The Rosetta-derived fits in
+``disulfide.yaml`` are Weibull / von Mises densities.
 """
 
 from __future__ import annotations
+
+import math
 
 import jax.numpy as jnp
 
@@ -43,19 +40,7 @@ from jtmol.types import Array
 
 # ``exp(-20)`` floor inside the outer ``log`` of each mixture-of-peaks
 # term. Matches the upstream C++ implementation (``MEST = exp(-20.0)``).
-_MEST = jnp.exp(jnp.asarray(-20.0))
-
-
-def _polyval(coeffs: Array, x: Array) -> Array:
-    """Evaluate a standard polynomial via Horner's method.
-
-    Re-exports :func:`jax.numpy.polyval` for term-local parity with
-    the upstream polynomial idiom (coefficients in descending-power
-    order). The disulfide potentials use Weibull / von Mises forms, not
-    plain polynomials, but some callers still want a ``jnp.polyval``
-    shortcut keyed by this module.
-    """
-    return jnp.polyval(coeffs, x)
+_MEST = math.exp(-20.0)
 
 
 def _distance_score(ssdist: Array, p) -> Array:
@@ -91,8 +76,7 @@ def _vm_mixture_score(angle: Array, logAs, kappas, mus) -> Array:
 
     ``logAs``, ``kappas``, ``mus`` are tuples of arrays (one per peak).
     """
-    exps = [jnp.exp(lA) * jnp.exp(k * jnp.cos(angle - m))
-            for lA, k, m in zip(logAs, kappas, mus)]
+    exps = [jnp.exp(lA) * jnp.exp(k * jnp.cos(angle - m)) for lA, k, m in zip(logAs, kappas, mus)]
     total = exps[0]
     for e in exps[1:]:
         total = total + e
@@ -107,6 +91,8 @@ def disulfide_pair_E(
     cb_j: Array,
     sg_j: Array,
     params,
+    mirror_i=1.0,
+    mirror_j=1.0,
 ) -> Array:
     """Energy of one Cys-Cys pair.
 
@@ -120,21 +106,53 @@ def disulfide_pair_E(
         Mapping with the 26 disulfide global parameters (see
         :class:`jtmol.database.scoring.disulfide.DisulfideGlobalParameters`).
         Accepts either a ``dict`` or an object with attribute access.
+    mirror_i, mirror_j:
+        -1 for a D-cysteine, else 1. Reflecting a residue negates the
+        dihedrals it contributes, so a D-cysteine reads the L statistics at
+        the negated CA-CB-S-S dihedral, and a D-D pair at the negated
+        CB-S-S-CB dihedral. An L-D pair reads the mixed CB-S-S-CB
+        distribution, which is symmetric.
 
     Returns
     -------
-    ``float32[...]`` — the weighted sum of the four 1-D potentials, minus
+    ``float32[...]`` - the weighted sum of the four 1-D potentials, minus
     the global ``shift`` constant. Broadcasts over the leading batch
     dimensions of the coordinate inputs.
     """
-    p = _params_as_dict(params)
+    return disulfide_internal_E(
+        distance(sg_i, sg_j),
+        pt_interior_angle(cb_i, sg_i, sg_j),
+        pt_interior_angle(cb_j, sg_j, sg_i),
+        dihedral_angle(cb_i, sg_i, sg_j, cb_j),
+        dihedral_angle(ca_i, cb_i, sg_i, sg_j),
+        dihedral_angle(ca_j, cb_j, sg_j, sg_i),
+        params,
+        mirror_i,
+        mirror_j,
+    )
 
-    ssdist = distance(sg_i, sg_j)
-    ang_i = pt_interior_angle(cb_i, sg_i, sg_j)
-    ang_j = pt_interior_angle(cb_j, sg_j, sg_i)
-    dihed_ss = dihedral_angle(cb_i, sg_i, sg_j, cb_j)
-    dihed_cs_i = dihedral_angle(ca_i, cb_i, sg_i, sg_j)
-    dihed_cs_j = dihedral_angle(ca_j, cb_j, sg_j, sg_i)
+
+def disulfide_internal_E(
+    ssdist: Array,
+    ang_i: Array,
+    ang_j: Array,
+    dihed_ss: Array,
+    dihed_cs_i: Array,
+    dihed_cs_j: Array,
+    params,
+    mirror_i=1.0,
+    mirror_j=1.0,
+) -> Array:
+    """Energy of one Cys-Cys pair from its internal coordinates.
+
+    ``ssdist`` is the S-S distance, ``ang_i`` and ``ang_j`` the CB-S-S angles,
+    ``dihed_ss`` the CB-S-S-CB dihedral and ``dihed_cs_i`` and ``dihed_cs_j``
+    the CA-CB-S-S dihedrals, as :func:`disulfide_pair_E` measures them. The
+    other arguments are those of :func:`disulfide_pair_E`.
+    """
+    p = _params_as_dict(params)
+    dihed_cs_i = mirror_i * dihed_cs_i
+    dihed_cs_j = mirror_j * dihed_cs_j
 
     e = -p["shift"]
 
@@ -142,20 +160,23 @@ def disulfide_pair_E(
     e = e + p["wt_len"] * _distance_score(ssdist, p)
 
     # CA-CB-S angles.
-    e = e + p["wt_ang"] * _vm1_score(
-        ang_i, p["a_logA"], p["a_kappa"], p["a_mu"]
-    )
-    e = e + p["wt_ang"] * _vm1_score(
-        ang_j, p["a_logA"], p["a_kappa"], p["a_mu"]
-    )
+    e = e + p["wt_ang"] * _vm1_score(ang_i, p["a_logA"], p["a_kappa"], p["a_mu"])
+    e = e + p["wt_ang"] * _vm1_score(ang_j, p["a_logA"], p["a_kappa"], p["a_mu"])
 
     # CB-S-S-CB dihedral (2-peak mixture).
-    e = e + p["wt_dih_ss"] * _vm_mixture_score(
-        dihed_ss,
+    homochiral = _vm_mixture_score(
+        mirror_i * dihed_ss,
         (p["dss_logA1"], p["dss_logA2"]),
         (p["dss_kappa1"], p["dss_kappa2"]),
         (p["dss_mu1"], p["dss_mu2"]),
     )
+    mixed = _vm_mixture_score(
+        dihed_ss,
+        (p["dss_mixed_logA1"], p["dss_mixed_logA2"]),
+        (p["dss_mixed_kappa1"], p["dss_mixed_kappa2"]),
+        (p["dss_mixed_mu1"], p["dss_mixed_mu2"]),
+    )
+    e = e + p["wt_dih_ss"] * jnp.where(mirror_i == mirror_j, homochiral, mixed)
 
     # CA-CB-S-S dihedrals (3-peak mixture, once per cysteine).
     logAs = (p["dcs_logA1"], p["dcs_logA2"], p["dcs_logA3"])
@@ -171,18 +192,42 @@ def _params_as_dict(params) -> dict:
     """Accept either a mapping or an attrs-style struct."""
     if isinstance(params, dict):
         return params
-    # attrs / plain object — read attributes lazily on first use.
+    # attrs / plain object - read attributes lazily on first use.
     names = (
-        "d_location", "d_scale", "d_shape",
-        "a_logA", "a_kappa", "a_mu",
-        "dss_logA1", "dss_kappa1", "dss_mu1",
-        "dss_logA2", "dss_kappa2", "dss_mu2",
-        "dcs_logA1", "dcs_mu1", "dcs_kappa1",
-        "dcs_logA2", "dcs_mu2", "dcs_kappa2",
-        "dcs_logA3", "dcs_mu3", "dcs_kappa3",
-        "wt_dih_ss", "wt_dih_cs", "wt_ang", "wt_len", "shift",
+        "d_location",
+        "d_scale",
+        "d_shape",
+        "a_logA",
+        "a_kappa",
+        "a_mu",
+        "dss_logA1",
+        "dss_kappa1",
+        "dss_mu1",
+        "dss_logA2",
+        "dss_kappa2",
+        "dss_mu2",
+        "dcs_logA1",
+        "dcs_mu1",
+        "dcs_kappa1",
+        "dcs_logA2",
+        "dcs_mu2",
+        "dcs_kappa2",
+        "dcs_logA3",
+        "dcs_mu3",
+        "dcs_kappa3",
+        "wt_dih_ss",
+        "wt_dih_cs",
+        "wt_ang",
+        "wt_len",
+        "shift",
+        "dss_mixed_logA1",
+        "dss_mixed_kappa1",
+        "dss_mixed_mu1",
+        "dss_mixed_logA2",
+        "dss_mixed_kappa2",
+        "dss_mixed_mu2",
     )
-    return {n: jnp.asarray(getattr(params, n)) for n in names}
+    return {n: getattr(params, n) for n in names}
 
 
-__all__ = ["disulfide_pair_E"]
+__all__ = ["disulfide_internal_E", "disulfide_pair_E"]

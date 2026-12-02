@@ -1,11 +1,11 @@
 """Abstract base class for a single energy term.
 
 Upstream reference: :mod:`tmol.score.energy_term`. That torch version is
-built around the torch nn.Module machinery — ``setup_block_type``,
+built around the torch nn.Module machinery - ``setup_block_type``,
 ``setup_packed_block_types``, ``setup_poses``, and per-call rendering
 into a ``torch.nn.Module`` that the minimizer can autograd through.
 
-In JAX we collapse all of that into two calls:
+Here all of that collapses into two calls:
 
 * :meth:`setup_for_pose_stack` runs *once* per :class:`PoseStack` and
   produces a pytree ("term state") of precomputed, conformation-independent
@@ -27,9 +27,9 @@ the energy evaluation.
 
 Subclasses should override:
 
-    * ``score_types_provided``        — required, static list
-    * ``setup_for_pose_stack``        — optional, defaults to empty dict
-    * ``__call__``                    — required; pure function of
+    * ``score_types_provided``        - required, static list
+    * ``setup_for_pose_stack``        - optional, defaults to empty dict
+    * ``__call__``                    - required; pure function of
                                         (pose_stack, term_state, coords).
 """
 
@@ -64,6 +64,9 @@ class EnergyTerm(ABC):
     def __init__(self, param_db: Any):
         self.param_db = param_db
 
+    def set_options(self, options: dict[str, Any]) -> None:
+        """Take the score function's options; a term reads the keys it knows."""
+
     # ------------------------------------------------------------------ #
     # Metadata.                                                          #
     # ------------------------------------------------------------------ #
@@ -72,7 +75,7 @@ class EnergyTerm(ABC):
     def score_types_provided(self) -> list[ScoreType]:
         """Return the list of score types this term can compute.
 
-        The order here is merely documentary — :meth:`__call__` returns
+        The order here is merely documentary - :meth:`__call__` returns
         a dict keyed by :class:`ScoreType`, so the order in which a term
         reports its channels has no effect on the weighted total.
         """
@@ -93,7 +96,7 @@ class EnergyTerm(ABC):
         Parameters
         ----------
         pose_stack
-            The :class:`PoseStack` we will eventually score.
+            The :class:`PoseStack` to be scored.
         pbt
             Optional :class:`PackedBlockTypes` override. Defaults to
             ``pose_stack.packed_block_types`` when ``None``. This is
@@ -104,7 +107,7 @@ class EnergyTerm(ABC):
         -------
         pytree
             Any JAX pytree. The default implementation returns an empty
-            dict — terms that depend only on :class:`PoseStack` arrays
+            dict - terms that depend only on :class:`PoseStack` arrays
             already exposed via standard fields (e.g. :class:`RefEnergyTerm`,
             which only needs ``block_type_ind``) can leave this alone.
         """
@@ -127,7 +130,7 @@ class EnergyTerm(ABC):
         Parameters
         ----------
         pose_stack
-            The pose stack whose conformation we are scoring. In the
+            The pose stack whose conformation is scored. In the
             ``coords_override`` branch below, the rest of the pose stack
             (block types, offsets, connections, ...) is still read from
             here; only the coordinate array is substituted.

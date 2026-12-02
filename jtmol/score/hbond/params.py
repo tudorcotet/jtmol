@@ -8,14 +8,14 @@ This module owns three separable concerns:
   fade temperature, the A-H cutoff distance).
 * **Per-donor-type / per-acceptor-type weights.** Paired as a 2-D
   ``[n_donor_types, n_acceptor_types]`` "pair" table. The upstream code
-  factors these into ``donor_weight * acceptor_weight`` and we preserve
-  that factorization here for clarity, then multiply into a single pair
-  weight ready for use.
+  factors these into ``donor_weight * acceptor_weight``; that
+  factorization is kept here and then multiplied into a single pair
+  weight.
 * **Polynomial tables.** Four polynomial fits per (donor_type,
   acceptor_type) pair: AH distance, cos(AHD) (actually angle-not-cos,
   see ``potentials.py``), cos(BAH), and the sp2 chi penalty (often
-  referred to as ``cosBAH_chi`` in the upstream code — a misnomer
-  preserved for compatibility).
+  referred to as ``cosBAH_chi`` in the upstream code, a misnomer that
+  jtmol shares).
 
 Polynomial layout matches the C++ ``HBondPoly`` struct: 11 coefficients
 in descending-power order (``numpy.polyval`` convention), plus an
@@ -36,12 +36,16 @@ a downstream scoring pass needs given a PoseStack + its PackedBlockTypes
 
 from __future__ import annotations
 
+import warnings
 from typing import Any, Tuple
 
+import attrs
+import jax
 import jax.numpy as jnp
 import numpy as np
 
-from jtmol.types import pytree_dataclass
+from jtmol.score.common.palette import kept_on
+from jtmol.types import as_jnp, pytree_dataclass
 
 
 # --------------------------------------------------------------------- #
@@ -66,7 +70,11 @@ _HYB_NAME_TO_INT = {
 # --------------------------------------------------------------------- #
 
 
+# The four parts of HBondParams ride as pytree metadata of the whole. They
+# compare by identity: field-wise equality of their arrays has no truth
+# value, and jit compares metadata when a second pose is scored.
 @pytree_dataclass
+@attrs.define(slots=False, eq=False)
 class HBondGlobalParams:
     """Scalar global knobs for the hbond potential.
 
@@ -86,7 +94,7 @@ class HBondGlobalParams:
     def from_db(cls, hbond_db: Any) -> "HBondGlobalParams":
         """Build a ``HBondGlobalParams`` from a parsed ``HBondDatabase``.
 
-        ``max_ah_dist`` is derived — it's the largest A-H cutoff across
+        ``max_ah_dist`` is derived - it's the largest A-H cutoff across
         all distance polynomials in the database, and gates the
         short-circuit in the pair scoring loop.
         """
@@ -94,7 +102,7 @@ class HBondGlobalParams:
         polys = hbond_db.polynomial_parameters
         ahdist_polys = [p for p in polys if p.dimension == "hbgd_AHdist"]
         max_ah = max(p.xmax for p in ahdist_polys) if ahdist_polys else 6.0
-        f = lambda v: jnp.asarray(v, dtype=jnp.float32)
+        f = lambda v: as_jnp(v, dtype=np.float32)
         return cls(
             hb_sp2_range_span=f(g.hb_sp2_range_span),
             hb_sp2_BAH180_rise=f(g.hb_sp2_BAH180_rise),
@@ -106,6 +114,7 @@ class HBondGlobalParams:
 
 
 @pytree_dataclass
+@attrs.define(slots=False, eq=False)
 class HBondPairParams:
     """Per (donor_type, acceptor_type) scalar pair knobs.
 
@@ -123,19 +132,20 @@ class HBondPairParams:
 
 
 @pytree_dataclass
+@attrs.define(slots=False, eq=False)
 class HBondPolynomials:
     """Four polynomial tables, each indexed by (donor_type, acceptor_type).
 
     Each tensor carries its 11 coefficients + (x_lo, x_hi) + (y_lo, y_hi)
-    as a trailing "param" axis of length 15 (11 + 2 + 2). This layout
-    lets us gather a full polynomial spec with one ``lax.gather`` call.
+    as a trailing "param" axis of length 15 (11 + 2 + 2). With this
+    layout one ``lax.gather`` call fetches a full polynomial spec.
 
     Fields:
 
-    * ``AHdist_poly`` — A-H distance.
-    * ``cosAHD_poly`` — AHD *angle* (the polynomial is fit in angle
+    * ``AHdist_poly`` - A-H distance.
+    * ``cosAHD_poly`` - AHD *angle* (the polynomial is fit in angle
       space despite the ``cos`` in the name; see ``potentials.py``).
-    * ``cosBAH_poly`` — cos(BAH).
+    * ``cosBAH_poly`` - cos(BAH).
 
     The sp2 chi penalty is analytic (see :func:`chi_angle_V`), not a
     polynomial, so no chi table is stored here.
@@ -152,6 +162,7 @@ class HBondPolynomials:
 
 
 @pytree_dataclass
+@attrs.define(slots=False, eq=False)
 class HBondAtomParams:
     """Per-pose donor / acceptor atom indices + types.
 
@@ -194,11 +205,11 @@ class HBondParams:
 
     Bundles five pieces the pair-eval kernel needs:
 
-    * ``atom_params`` — per-pose donor/acceptor indices.
-    * ``pair_params`` — per (donor_type, acceptor_type) weights + hyb.
-    * ``polynomials`` — per (donor_type, acceptor_type) polynomials.
-    * ``global_params`` — scalar knobs.
-    * ``donor_acceptor_bond_sep`` — ``int32[P, D, A]`` chemical-bond
+    * ``atom_params`` - per-pose donor/acceptor indices.
+    * ``pair_params`` - per (donor_type, acceptor_type) weights + hyb.
+    * ``polynomials`` - per (donor_type, acceptor_type) polynomials.
+    * ``global_params`` - scalar knobs.
+    * ``donor_acceptor_bond_sep`` - ``int32[P, D, A]`` chemical-bond
       path length between each donor-H and acceptor atom. Pairs with
       ``< 5`` bonds between them are excluded from the score (upstream
       count-pair convention; matches ``hbond_pose_score.impl.hh``).
@@ -218,27 +229,25 @@ class HBondParams:
 
 def _poly_to_array(poly_entry: Any) -> np.ndarray:
     """Pack one ``PolynomialParameters`` into a flat float64[15] vector:
-    ``[c_a ... c_k, x_lo, x_hi, y_lo, y_hi]``.
+    ``[c_10 ... c_0, x_lo, x_hi, y_lo, y_hi]``.
 
     Upstream tmol stores hbond polynomial coefficients in ``double``
     precision (``bound_poly<11, double>`` in ``potentials.hh``) and the
-    YAML source values carry ~10 significant digits — well beyond f32's
+    YAML source values carry ~10 significant digits - well beyond f32's
     7 digits. For a degree-10 polynomial with coefficients spanning
     ``~1e3`` at x ~ 2.5, f32 coefficient storage causes ~0.004 absolute
     error in the AHD / AH-distance terms, which accumulates to ~0.45
-    kcal/mol on 1ubq (the 0.816% residual we were chasing).
+    kcal/mol on 1ubq.
     Keeping the coefficients in f64 eliminates this drift while the
     geometry stays in f32 (same as upstream's ``Real=float`` typical
-    instantiation — ``bound_poly`` promotes ``x`` to double implicitly).
+    instantiation - ``bound_poly`` promotes ``x`` to double implicitly).
     """
     coeffs = np.asarray(
-        [getattr(poly_entry, "c_" + c) for c in "abcdefghijk"],
+        [getattr(poly_entry, f"c_{n}") for n in range(10, -1, -1)],
         dtype=np.float64,
     )
     x_range = np.asarray([poly_entry.xmin, poly_entry.xmax], dtype=np.float64)
-    y_bound = np.asarray(
-        [poly_entry.min_val, poly_entry.max_val], dtype=np.float64
-    )
+    y_bound = np.asarray([poly_entry.min_val, poly_entry.max_val], dtype=np.float64)
     return np.concatenate([coeffs, x_range, y_bound])
 
 
@@ -252,12 +261,10 @@ def _build_pair_tables(
     per-atom type assignments.
     """
     donor_types = list(
-        getattr(hbond_db, "don_type_params", None)
-        or getattr(hbond_db, "donor_type_params", [])
+        getattr(hbond_db, "don_type_params", None) or getattr(hbond_db, "donor_type_params", [])
     )
     acceptor_types = list(
-        getattr(hbond_db, "acc_type_params", None)
-        or getattr(hbond_db, "acceptor_type_params", [])
+        getattr(hbond_db, "acc_type_params", None) or getattr(hbond_db, "acceptor_type_params", [])
     )
     donor_type_to_idx = {g.name: i for i, g in enumerate(donor_types)}
     acceptor_type_to_idx = {g.name: i for i, g in enumerate(acceptor_types)}
@@ -273,13 +280,12 @@ def _build_pair_tables(
     # indirection: hbond_db.acceptor_atom_types maps atom-type -> hb
     # acceptor-type; chemical_db.atom_types carries the hybridization.
     atom_hyb = {
-        at.name: _HYB_NAME_TO_INT.get(at.acceptor_hybridization, 0)
-        for at in chemical_db.atom_types
+        at.name: _HYB_NAME_TO_INT.get(at.acceptor_hybridization, 0) for at in chemical_db.atom_types
     }
     acc_hyb = np.zeros(n_acc, dtype=np.int32)
     for mapping in hbond_db.acceptor_atom_types:
         # Each atom-type may pair with exactly one acceptor-type in the
-        # YAML, so the first one we see wins (the hybridization is a
+        # YAML, so the first one wins (the hybridization is a
         # property of the atom-type anyway).
         idx = acceptor_type_to_idx.get(mapping.acceptor_type)
         if idx is None:
@@ -288,15 +294,15 @@ def _build_pair_tables(
     hyb = np.broadcast_to(acc_hyb[None, :], (n_don, n_acc)).astype(np.int32)
 
     pair_params = HBondPairParams(
-        weight=jnp.asarray(weight),
-        acceptor_hybridization=jnp.asarray(hyb),
+        weight=as_jnp(weight),
+        acceptor_hybridization=as_jnp(hyb),
     )
 
     # Polynomial tables. Each pair slot gets its own full [15] vector;
     # slots with no explicit pair entry stay zero-filled, which makes
-    # ``bound_poly`` return ``y_lo = y_hi = 0`` (our sentinel). We keep
-    # coefficients in f64 to match upstream's ``bound_poly<11, double>``
-    # precision — see ``_poly_to_array`` docstring for the rationale.
+    # ``bound_poly`` return ``y_lo = y_hi = 0`` (the sentinel). The
+    # coefficients stay in f64 to match upstream's ``bound_poly<11, double>``
+    # precision - see ``_poly_to_array`` docstring for the rationale.
     poly_by_name = {p.name: _poly_to_array(p) for p in hbond_db.polynomial_parameters}
     zeros = np.zeros(15, dtype=np.float64)
 
@@ -314,9 +320,9 @@ def _build_pair_tables(
         bah[di, ai] = poly_by_name.get(pp.cosBAH, zeros)
 
     polynomials = HBondPolynomials(
-        AHdist_poly=jnp.asarray(ahdist),
-        cosAHD_poly=jnp.asarray(ahd),
-        cosBAH_poly=jnp.asarray(bah),
+        AHdist_poly=as_jnp(ahdist),
+        cosAHD_poly=as_jnp(ahd),
+        cosBAH_poly=as_jnp(bah),
     )
 
     return pair_params, polynomials, donor_type_to_idx, acceptor_type_to_idx
@@ -367,7 +373,7 @@ def _neighbors_of(
             # Intra-residue bond; partner on the same block.
             out.append(offset + partner_atm)
             continue
-        # Inter-residue bond: partner_atm == -1, conn_id tells us which
+        # Inter-residue bond: partner_atm == -1, conn_id names the
         # connection on this block to follow.
         conn_id = int(all_bonds_pbt[bt, bidx, 2])
         if conn_id < 0:
@@ -404,8 +410,8 @@ def _resolve_icoor_ancestor(
 
     The icoor tree can reference either an atom on this block (by atom
     name) or a connection point (by connection name, typically ``"up"``
-    or ``"down"``). In the latter case, we follow the inter-residue
-    connection to the neighboring block's connection atom.
+    or ``"down"``). In the latter case, the inter-residue
+    connection is followed to the neighboring block's connection atom.
 
     Returns ``-1`` if the name cannot be resolved (e.g. a truncated
     chain where ``down`` on residue 0 has no partner).
@@ -456,9 +462,9 @@ def _pick_acceptor_bases(
     * sp2:  B = first heavy bonded to A; B0 = first neighbor of B != A
             (the B-walk skips back-to-start-residue hops so chain-ends
             see sensible frames).
-    * sp3:  B0 = first H bonded to A; B = first neighbor of A != B0.
-            The H anchors the softmax-faded BAH(B) + BAH(B0) blend used
-            by the sp3 potential.
+    * sp3:  B = first heavy bonded to A; B0 = first H bonded to A, else
+            another atom bonded to A, else B. The sp3 potential blends
+            BAH(B) and BAH(B0).
     * ring: B = first non-H bonded to A; B0 = next non-H neighbor of A,
             != B. Both frame atoms are ring-flanking heavy atoms, matching
             the convention the polynomial tables were fit against.
@@ -497,9 +503,16 @@ def _pick_acceptor_bases(
         return False
 
     nbrs_A = _neighbors_of(
-        bt, A_local, block_ind, bco, bti,
-        all_bonds_pbt, atom_all_bond_ranges_pbt,
-        conn_atoms_pbt, n_atoms_per_type, inter_residue_connections_pose,
+        bt,
+        A_local,
+        block_ind,
+        bco,
+        bti,
+        all_bonds_pbt,
+        atom_all_bond_ranges_pbt,
+        conn_atoms_pbt,
+        n_atoms_per_type,
+        inter_residue_connections_pose,
     )
 
     if hybridization == HYBRIDIZATION_SP2:
@@ -515,15 +528,22 @@ def _pick_acceptor_bases(
         if b_block < 0:
             return (-1, -1)
         nbrs_B = _neighbors_of(
-            b_bt, b_local, b_block, bco, bti,
-            all_bonds_pbt, atom_all_bond_ranges_pbt,
-            conn_atoms_pbt, n_atoms_per_type, inter_residue_connections_pose,
+            b_bt,
+            b_local,
+            b_block,
+            bco,
+            bti,
+            all_bonds_pbt,
+            atom_all_bond_ranges_pbt,
+            conn_atoms_pbt,
+            n_atoms_per_type,
+            inter_residue_connections_pose,
         )
         B0 = -1
         for nbr in nbrs_B:
             nbr_block, _, _ = _locate_atom(nbr, bco, bti, n_atoms_per_type)
             # Matches the upstream "skip back-to-start-residue" guard:
-            # if the walk has already left A's block, we don't want to
+            # if the walk has already left A's block, it must not
             # step back onto it for B0 (avoids degenerate frames when a
             # neighboring block is being redesigned).
             if b_block != block_ind and nbr_block == block_ind:
@@ -536,31 +556,20 @@ def _pick_acceptor_bases(
         return (B, B0)
 
     if hybridization == HYBRIDIZATION_SP3:
-        # First H neighbor is B0; first non-B0 neighbor is B.
-        # This matches upstream ``BlockCentricAcceptorBases::sp3_acceptor_base``
-        # exactly: the softmax-faded BAH blend evaluates against B (the
-        # heavy-atom frame) and B0 (the proton-frame), and at canonical
-        # hbond geometries one of the two gets a favourable polynomial
-        # value while the other fades out.
-        B0 = -1
-        for nbr in nbrs_A:
-            if is_h(nbr):
-                B0 = nbr
-                break
-        if B0 < 0:
-            return (-1, -1)
-        B = -1
-        for nbr in nbrs_A:
-            if nbr != B0:
-                B = nbr
-                break
+        # Upstream ``sp3_acceptor_base``: B is the first heavy neighbour;
+        # B0 is a bonded hydrogen, else any other bonded atom (the second
+        # carbon of an ether oxygen such as a nucleotide's O4'), else B.
+        B = next((nbr for nbr in nbrs_A if not is_h(nbr)), -1)
         if B < 0:
             return (-1, -1)
+        B0 = next((nbr for nbr in nbrs_A if is_h(nbr)), -1)
+        if B0 < 0:
+            B0 = next((nbr for nbr in nbrs_A if nbr != B), B)
         return (B, B0)
 
     if hybridization == HYBRIDIZATION_RING:
         # First non-H neighbor is B; next non-H neighbor (!= B) is B0.
-        # This keeps both frame atoms in the ring — the icoor grand_parent
+        # This keeps both frame atoms in the ring - the icoor grand_parent
         # for some ring nitrogens (e.g. HIS ND1) walks out of the ring to
         # the sidechain stem, which rotates the BAH axis off-canonical.
         B = -1
@@ -584,12 +593,26 @@ def _pick_acceptor_bases(
         icoor_idx = int(at_to_icoor_ind[A_local])
         icoor = bt_obj.icoors[icoor_idx]
         B_icoor = _resolve_icoor_ancestor(
-            icoor.parent, bt_obj, bt, block_ind, bco, bti,
-            n_atoms_per_type, conn_atoms_pbt, inter_residue_connections_pose,
+            icoor.parent,
+            bt_obj,
+            bt,
+            block_ind,
+            bco,
+            bti,
+            n_atoms_per_type,
+            conn_atoms_pbt,
+            inter_residue_connections_pose,
         )
         B0_icoor = _resolve_icoor_ancestor(
-            icoor.grand_parent, bt_obj, bt, block_ind, bco, bti,
-            n_atoms_per_type, conn_atoms_pbt, inter_residue_connections_pose,
+            icoor.grand_parent,
+            bt_obj,
+            bt,
+            block_ind,
+            bco,
+            bti,
+            n_atoms_per_type,
+            conn_atoms_pbt,
+            inter_residue_connections_pose,
         )
         if B_icoor < 0 or B0_icoor < 0:
             return (-1, -1)
@@ -628,16 +651,20 @@ def _hbond_per_bt_cache(
     atype_to_don_type: dict,
     atype_to_acc_type: dict,
 ) -> Tuple[
-    np.ndarray, np.ndarray,  # donor_local (H, D), donor_type
-    np.ndarray, np.ndarray,  # n_donors_per_bt, donor_mask
-    np.ndarray, np.ndarray,  # acc_local (A, B, B0), acc_type
-    np.ndarray, np.ndarray,  # acc_hyb, n_accs_per_bt
+    np.ndarray,
+    np.ndarray,  # donor_local (H, D), donor_type
+    np.ndarray,
+    np.ndarray,  # n_donors_per_bt, donor_mask
+    np.ndarray,
+    np.ndarray,  # acc_local (A, B, B0), acc_type
+    np.ndarray,
+    np.ndarray,  # acc_hyb, n_accs_per_bt
     np.ndarray,  # acc_mask
 ]:
     """Palette-level cache of per-BT donor / acceptor lists.
 
     Returns padded numpy arrays keyed by block type so the per-pose
-    identification loop is a pure index-offset scatter — no per-pose
+    identification loop is a pure index-offset scatter - no per-pose
     bond-graph walk, no Python per-acceptor hybridization branch.
 
     Layout:
@@ -649,7 +676,7 @@ def _hbond_per_bt_cache(
     ``donor_mask`` ``bool[n_types, max_n_donors]``
     ``acc_local`` ``int32[n_types, max_n_acceptors, 3]``
         Per-BT list of (A_local, B_local, B0_local). ``-1`` sentinels
-        flag "B lives via an inter-residue connection" — the per-pose
+        flag "B lives via an inter-residue connection" - the per-pose
         path resolves those using
         :func:`_resolve_icoor_ancestor` semantics.
     ``acc_type`` ``int32[n_types, max_n_acceptors]``
@@ -662,22 +689,24 @@ def _hbond_per_bt_cache(
     the per-pose code then runs the full
     :func:`_pick_acceptor_bases` path for those few cases only.
     """
-    cache_attr = "_hbond_per_bt_cache"
-    cached = getattr(pbt, cache_attr, None)
-    if cached is not None:
-        return cached
+    # the types of the two maps tell the hydrogen-bond databases apart
+    maps = frozenset(atype_to_don_type.items()), frozenset(atype_to_acc_type.items())
+    return kept_on(
+        pbt,
+        ("hbond", id(chemical_db), *maps),
+        lambda: _hbond_per_bt(pbt, chemical_db, atype_to_don_type, atype_to_acc_type),
+        chemical_db,
+    )
 
+
+def _hbond_per_bt(
+    pbt: Any, chemical_db: Any, atype_to_don_type: dict, atype_to_acc_type: dict
+) -> tuple:
     atom_types_list = list(chemical_db.atom_types)
     atype_is_donor = np.asarray([a.is_donor for a in atom_types_list], dtype=bool)
-    atype_is_acceptor = np.asarray(
-        [a.is_acceptor for a in atom_types_list], dtype=bool
-    )
-    atype_is_polarh = np.asarray(
-        [a.is_polarh for a in atom_types_list], dtype=bool
-    )
-    atype_is_hydrogen = np.asarray(
-        [a.element == "H" for a in atom_types_list], dtype=bool
-    )
+    atype_is_acceptor = np.asarray([a.is_acceptor for a in atom_types_list], dtype=bool)
+    atype_is_polarh = np.asarray([a.is_polarh for a in atom_types_list], dtype=bool)
+    atype_is_hydrogen = np.asarray([a.element == "H" for a in atom_types_list], dtype=bool)
     atype_hybridization = np.asarray(
         [_HYB_NAME_TO_INT.get(a.acceptor_hybridization, 0) for a in atom_types_list],
         dtype=np.int32,
@@ -779,7 +808,7 @@ def _hbond_per_bt_cache(
             acc_mask[bt, j] = True
         n_accs_per_bt[bt] = len(accs_per_bt[bt])
 
-    result = (
+    return (
         donor_local,
         donor_type,
         n_donors_per_bt,
@@ -790,11 +819,6 @@ def _hbond_per_bt_cache(
         n_accs_per_bt,
         acc_mask,
     )
-    try:
-        setattr(pbt, cache_attr, result)
-    except (AttributeError, TypeError):
-        pass  # frozen pbt; re-compute on next call is fine
-    return result
 
 
 def _pick_intra_block_acceptor_bases(
@@ -835,26 +859,16 @@ def _pick_intra_block_acceptor_bases(
         return (bL, b0L)
 
     if hyb == HYBRIDIZATION_SP3:
-        b0L = -1
-        for nbr in nbrs:
-            at_nbr = int(ats_here[nbr])
-            if at_nbr < 0:
-                continue
-            if atype_is_hydrogen[at_nbr]:
-                b0L = nbr
-                break
-        if b0L < 0:
-            return (-1, -1)
-        bL = -1
-        for nbr in nbrs:
-            if nbr != b0L:
-                at_nbr = int(ats_here[nbr])
-                if at_nbr < 0:
-                    continue
-                bL = nbr
-                break
+        real = [nbr for nbr in nbrs if int(ats_here[nbr]) >= 0]
+        is_h = [bool(atype_is_hydrogen[int(ats_here[nbr])]) for nbr in real]
+        bL = next((nbr for nbr, h in zip(real, is_h) if not h), -1)
         if bL < 0:
             return (-1, -1)
+        b0L = next((nbr for nbr, h in zip(real, is_h) if h), -1)
+        if b0L < 0:
+            # -1 when A has no second atom in the block: the walk over the
+            # pose's bonds then looks across the block's connections.
+            b0L = next((nbr for nbr in real if nbr != bL), -1)
         return (bL, b0L)
 
     if hyb == HYBRIDIZATION_RING:
@@ -892,10 +906,18 @@ def _identify_donors_acceptors_for_pose(
     atype_to_don_type: dict,
     atype_to_acc_type: dict,
 ) -> Tuple[
-    np.ndarray, np.ndarray, np.ndarray,  # donor H, heavy D, donor-type
-    np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray,  # acc atom/B/B0/type/hyb
-    np.ndarray, np.ndarray,  # donor_block, donor_iter_in_block (for upstream-bug count-pair)
-    np.ndarray, np.ndarray,  # acc_block, acc_iter_in_block
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,  # donor H, heavy D, donor-type
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,  # acc atom/B/B0/type/hyb
+    np.ndarray,
+    np.ndarray,  # donor_block, donor_iter_in_block (for upstream-bug count-pair)
+    np.ndarray,
+    np.ndarray,  # acc_block, acc_iter_in_block
 ]:
     """Walk a single pose, return per-atom lists for donors & acceptors.
 
@@ -908,18 +930,18 @@ def _identify_donors_acceptors_for_pose(
     per-pose palette walk. Only acceptors whose intra-block base walk
     fails (``-1`` sentinels in the cache) hit the full
     :func:`_pick_acceptor_bases` path with inter-residue connection
-    resolution — that short-circuit saves ~2x on 1UBQ-sized proteins.
+    resolution - that short-circuit saves ~2x on 1UBQ-sized proteins.
 
     All outputs are CPU numpy arrays; they'll be packed + padded into
     jax arrays by the caller.
 
     Also returns per-donor and per-acceptor ``(block_ind, iter_in_block)``
     metadata. The iter index is the donor's / acceptor's position in
-    the **sorted donor/acceptor list of its source block** — this is the
+    the **sorted donor/acceptor list of its source block** - this is the
     quantity upstream's tile-based count-pair query mistakenly uses as
     the tile_atom_idx when looking up path-distance for inter-block
     pairs (see :func:`hbond_params_for_pose_stack` for the bug-for-bug
-    rationale). We carry it here so the cp_sep matrix can be built with
+    rationale). It is carried here so the cp_sep matrix can be built with
     the same effective lookup upstream uses.
     """
     (
@@ -938,9 +960,9 @@ def _identify_donors_acceptors_for_pose(
     bco = np.asarray(pose_stack.block_coord_offset)[pose_ind]
 
     # --- Pure-numpy scatter: per-pose donor / acceptor globals --- #
-    # Each bti entry says which BT occupies this block; we look up its
-    # per-BT table of (local_H, local_D, donor_type) and add the block's
-    # coord offset. Padding blocks (bti < 0) get skipped via the mask.
+    # Each bti entry says which BT occupies this block; its
+    # per-BT table of (local_H, local_D, donor_type) is looked up and the block's
+    # coord offset added. Padding blocks (bti < 0) get skipped via the mask.
     real_block = bti >= 0
     safe_bti = np.where(real_block, bti, 0)
 
@@ -949,14 +971,12 @@ def _identify_donors_acceptors_for_pose(
     don_mask_pb = donor_mask_table[safe_bti] & real_block[:, None]  # [B, D]
     don_type_pb = donor_type_table[safe_bti]  # [B, D]
 
-    # Per-block iteration index in [0, max_donors_per_bt) — broadcast to
-    # the same [B, D] grid the mask is on so we can pull out
-    # iter-in-block for each donor when we condense.
+    # Per-block iteration index in [0, max_donors_per_bt) - broadcast to
+    # the same [B, D] grid the mask is on, which gives the
+    # iter-in-block of each donor after condensing.
     max_d_per_bt = don_local_pb.shape[1]
     block_idx_arr = np.arange(don_local_pb.shape[0], dtype=np.int32)[:, None]
-    don_iter_pb = np.broadcast_to(
-        np.arange(max_d_per_bt, dtype=np.int32), don_local_pb.shape[:2]
-    )
+    don_iter_pb = np.broadcast_to(np.arange(max_d_per_bt, dtype=np.int32), don_local_pb.shape[:2])
     don_block_pb = np.broadcast_to(block_idx_arr, don_local_pb.shape[:2])
 
     # Shift to global.
@@ -978,15 +998,11 @@ def _identify_donors_acceptors_for_pose(
 
     # Per-block iteration index for acceptors (mirrors donor path above).
     max_a_per_bt = acc_local_pb.shape[1]
-    acc_iter_pb = np.broadcast_to(
-        np.arange(max_a_per_bt, dtype=np.int32), acc_local_pb.shape[:2]
-    )
+    acc_iter_pb = np.broadcast_to(np.arange(max_a_per_bt, dtype=np.int32), acc_local_pb.shape[:2])
     acc_block_pb = np.broadcast_to(block_idx_arr, acc_local_pb.shape[:2])
 
     # Valid intra-block bases only.
-    has_intra_bases = (
-        (acc_local_pb[..., 1] >= 0) & (acc_local_pb[..., 2] >= 0)
-    )
+    has_intra_bases = (acc_local_pb[..., 1] >= 0) & (acc_local_pb[..., 2] >= 0)
     intra_ok = acc_mask_pb & has_intra_bases
 
     acc_A_global = bco_bc + acc_local_pb[..., 0]
@@ -1007,9 +1023,7 @@ def _identify_donors_acceptors_for_pose(
     fallback_needed = acc_mask_pb & (~has_intra_bases)
     if fallback_needed.any():
         atom_types_list = list(chemical_db.atom_types)
-        atype_is_hydrogen = np.asarray(
-            [a.element == "H" for a in atom_types_list], dtype=bool
-        )
+        atype_is_hydrogen = np.asarray([a.element == "H" for a in atom_types_list], dtype=bool)
         n_atoms_per_type = np.asarray(pbt.n_atoms)
         atom_types_pbt = np.asarray(pbt.atom_types)
         conn_atoms_pbt = np.asarray(pbt.conn_atoms)
@@ -1020,21 +1034,15 @@ def _identify_donors_acceptors_for_pose(
         active = pbt.active_block_types
         max_n_all_bonds = max((bt.all_bonds.shape[0] for bt in active), default=0)
         all_bonds_pbt = np.full((n_types, max_n_all_bonds, 3), -1, dtype=np.int32)
-        atom_all_bond_ranges_pbt = np.full(
-            (n_types, max_n_atoms, 2), -1, dtype=np.int32
-        )
+        atom_all_bond_ranges_pbt = np.full((n_types, max_n_atoms, 2), -1, dtype=np.int32)
         for i, rt in enumerate(active):
             nb = rt.all_bonds.shape[0]
             if nb > 0:
                 all_bonds_pbt[i, :nb, :] = rt.all_bonds.astype(np.int32)
             na = rt.n_atoms
             if na > 0:
-                atom_all_bond_ranges_pbt[i, :na, :] = (
-                    rt.atom_all_bond_ranges.astype(np.int32)
-                )
-        inter_residue_connections_pose = np.asarray(
-            pose_stack.inter_residue_connections
-        )[pose_ind]
+                atom_all_bond_ranges_pbt[i, :na, :] = rt.atom_all_bond_ranges.astype(np.int32)
+        inter_residue_connections_pose = np.asarray(pose_stack.inter_residue_connections)[pose_ind]
 
         extra_A: list[int] = []
         extra_B: list[int] = []
@@ -1079,21 +1087,13 @@ def _identify_donors_acceptors_for_pose(
             extra_iter.append(a_slot)
 
         if extra_A:
-            acc_intra = np.concatenate(
-                [acc_intra, np.asarray(extra_A, dtype=np.int32)]
-            )
-            acc_B_intra = np.concatenate(
-                [acc_B_intra, np.asarray(extra_B, dtype=np.int32)]
-            )
-            acc_B0_intra = np.concatenate(
-                [acc_B0_intra, np.asarray(extra_B0, dtype=np.int32)]
-            )
+            acc_intra = np.concatenate([acc_intra, np.asarray(extra_A, dtype=np.int32)])
+            acc_B_intra = np.concatenate([acc_B_intra, np.asarray(extra_B, dtype=np.int32)])
+            acc_B0_intra = np.concatenate([acc_B0_intra, np.asarray(extra_B0, dtype=np.int32)])
             acc_type_intra = np.concatenate(
                 [acc_type_intra, np.asarray(extra_type, dtype=np.int32)]
             )
-            acc_hyb_intra = np.concatenate(
-                [acc_hyb_intra, np.asarray(extra_hyb, dtype=np.int32)]
-            )
+            acc_hyb_intra = np.concatenate([acc_hyb_intra, np.asarray(extra_hyb, dtype=np.int32)])
             acc_block_intra = np.concatenate(
                 [acc_block_intra, np.asarray(extra_block, dtype=np.int32)]
             )
@@ -1115,6 +1115,31 @@ def _identify_donors_acceptors_for_pose(
         acc_block_intra,
         acc_iter_in_block_intra,
     )
+
+
+def pair_tables(hbond_db: Any, chemical_db: Any) -> tuple:
+    """``(pair_params, polynomials, atype_to_don_type, atype_to_acc_type,
+    global_params)`` of the two databases, built once per pair of them and
+    precision."""
+    x64 = jax.config.jax_enable_x64
+    cache_key = (id(hbond_db), id(chemical_db), x64)
+    cached = _HBOND_PAIR_TABLES_CACHE.get(cache_key)
+    if cached is None:
+        if not x64:
+            warnings.warn(
+                "jax_enable_x64 is off: the hydrogen-bond polynomials are evaluated in "
+                "float32, which changes the energy of a protein by tenths of a kcal/mol",
+                stacklevel=2,
+            )
+        pair_params, polynomials, d_idx, a_idx = _build_pair_tables(hbond_db, chemical_db)
+        tables = (
+            pair_params,
+            polynomials,
+            *_atom_type_hbond_maps(hbond_db, d_idx, a_idx),
+            HBondGlobalParams.from_db(hbond_db),
+        )
+        cached = _HBOND_PAIR_TABLES_CACHE[cache_key] = (hbond_db, chemical_db, tables)
+    return cached[2]
 
 
 def hbond_params_for_pose_stack(
@@ -1149,33 +1174,13 @@ def hbond_params_for_pose_stack(
     if chemical_db is None:
         chemical_db = pbt.chem_db
 
-    # The pair tables / global params are pure functions of
-    # (hbond_db, chemical_db), so memoise by ``id()``.
-    cache_key = (id(hbond_db), id(chemical_db))
-    cached_pair = _HBOND_PAIR_TABLES_CACHE.get(cache_key)
-    if cached_pair is None:
-        pair_params, polynomials, d_idx, a_idx = _build_pair_tables(
-            hbond_db, chemical_db
-        )
-        atype_to_don_type, atype_to_acc_type = _atom_type_hbond_maps(
-            hbond_db, d_idx, a_idx
-        )
-        global_params = HBondGlobalParams.from_db(hbond_db)
-        cached_pair = (
-            pair_params,
-            polynomials,
-            atype_to_don_type,
-            atype_to_acc_type,
-            global_params,
-        )
-        _HBOND_PAIR_TABLES_CACHE[cache_key] = cached_pair
     (
         pair_params,
         polynomials,
         atype_to_don_type,
         atype_to_acc_type,
         global_params,
-    ) = cached_pair
+    ) = pair_tables(hbond_db, chemical_db)
 
     n_poses = int(pose_stack.block_type_ind.shape[0])
 
@@ -1218,23 +1223,34 @@ def hbond_params_for_pose_stack(
     acc_blk = np.stack([_pad(t[10], max_acc, -1) for t in per_pose])
     acc_iter_blk = np.stack([_pad(t[11], max_acc, -1) for t in per_pose])
 
+    # device_put, not jnp.asarray: the latter compiles a conversion for every
+    # new array shape, and the donor and acceptor counts differ per structure.
     atom_params = HBondAtomParams(
-        donor_H_atom=jnp.asarray(don_H),
-        donor_heavy_atom=jnp.asarray(don_D),
-        donor_type=jnp.asarray(don_T),
-        acceptor_atom=jnp.asarray(acc_A),
-        acceptor_base=jnp.asarray(acc_B),
-        acceptor_base0=jnp.asarray(acc_B0),
-        acceptor_type=jnp.asarray(acc_T),
-        acceptor_hybridization=jnp.asarray(acc_H),
+        donor_H_atom=jax.device_put(don_H),
+        donor_heavy_atom=jax.device_put(don_D),
+        donor_type=jax.device_put(don_T),
+        acceptor_atom=jax.device_put(acc_A),
+        acceptor_base=jax.device_put(acc_B),
+        acceptor_base0=jax.device_put(acc_B0),
+        acceptor_type=jax.device_put(acc_T),
+        acceptor_hybridization=jax.device_put(acc_H),
     )
 
-    # Donor-acceptor bond separation matrix, gathered from the full
-    # [P, N, N] path-length cube. Imported lazily to avoid a circular
-    # import at module load time.
-    from jtmol.score.common.count_pair import pairwise_bonded_path_length
+    # Donor-acceptor bond separation matrix, evaluated on the [D, A] grid
+    # of atom pairs only. Imported lazily to avoid a circular import at
+    # module load time.
+    from jtmol.score.common.count_pair import bonded_path_length_at
 
-    bpl_pn_n = np.asarray(pairwise_bonded_path_length(pose_stack, pbt))
+    def grid_sep(pose, d_atoms, a_atoms):
+        sep = bonded_path_length_at(
+            pose_stack,
+            pbt,
+            np.repeat(d_atoms, a_atoms.shape[0]),
+            np.tile(a_atoms, d_atoms.shape[0]),
+            pose=pose,
+        )
+        return sep.reshape(d_atoms.shape[0], a_atoms.shape[0])
+
     # Gather per-pose [D, A] from [N, N]. Pad donors/acceptors carry -1
     # in their atom index; any ``[P, N, N]`` read at -1 is out-of-bounds,
     # so mask those to 0 (safe) and replace the result with ``max_sep``
@@ -1250,7 +1266,7 @@ def hbond_params_for_pose_stack(
     # :func:`_identify_donors_acceptors_for_pose` for the long-form note.
     # The net effect for an inter-block (donor, acceptor) pair is that
     # the separation is computed as if both sides were the atoms living
-    # at ``block_coord_offset + iter_in_block`` — not the true donor H
+    # at ``block_coord_offset + iter_in_block`` - not the true donor H
     # and acceptor heavy atom. Then the value is capped at
     # ``max_important_bond_separation + 1`` (= 5), since the upstream
     # loop initialises separation there and only takes the min.
@@ -1259,8 +1275,8 @@ def hbond_params_for_pose_stack(
     # pair: the *true* HG1->O separation is 6 bonds (would normally be
     # included), but upstream's stand-in atom-at-iter-position-1 in THR
     # (= CA) is only 4 bonds from VAL's N (the acceptor stand-in at
-    # iter-position-0), so the buggy kernel drops the pair. To match
-    # the upstream reference numbers, we reproduce the same lookup.
+    # iter-position-0), so the upstream kernel drops the pair. The same
+    # lookup is reproduced here, which matches the upstream energies.
     #
     # For intra-block pairs upstream uses ``block_type_path_distance``
     # directly with ``don_start + don_tile_ind`` (i.e. the *correct*
@@ -1281,7 +1297,7 @@ def hbond_params_for_pose_stack(
         # acceptor atom. Used for the intra-block case only.
         dH = np.where(valid_d, don_H[p], 0)
         aA = np.where(valid_a, acc_A[p], 0)
-        true_sep = bpl_pn_n[p, dH[:, None], aA[None, :]]
+        true_sep = grid_sep(p, dH, aA)
 
         # Compute upstream-style "fake" separation: use the
         # block-coord-offset + iter_in_block as the per-atom path-distance
@@ -1299,16 +1315,15 @@ def hbond_params_for_pose_stack(
         safe_a_iter = np.where(a_iter_p >= 0, a_iter_p, 0)
         fake_d_atom = bco_p[safe_d_blk] + safe_d_iter  # [D]
         fake_a_atom = bco_p[safe_a_blk] + safe_a_iter  # [A]
-        # Clamp to valid atom range so the bpl_pn_n gather does not
-        # OOB. Padding will be masked off below.
-        n_atoms_total = bpl_pn_n.shape[1]
+        # Clamp to the valid atom range. Padding is masked off below.
+        n_atoms_total = int(pose_stack.coords.shape[1])
         fake_d_atom = np.clip(fake_d_atom, 0, n_atoms_total - 1)
         fake_a_atom = np.clip(fake_a_atom, 0, n_atoms_total - 1)
-        fake_sep = bpl_pn_n[p, fake_d_atom[:, None], fake_a_atom[None, :]]
+        fake_sep = grid_sep(p, fake_d_atom, fake_a_atom)
         # Upstream caps inter-block separation at
         # ``max_important_bond_separation + 1`` (= 5) because the loop
         # only takes the min of the (ii, jj) values against the initial
-        # value of 5 — any "true" separation >= 5 stays at 5.
+        # value of 5 - any "true" separation >= 5 stays at 5.
         fake_sep = np.minimum(fake_sep, max_important_bond_sep + 1)
 
         # Decide per pair: intra (use true_sep) vs inter (use fake_sep).
@@ -1319,23 +1334,21 @@ def hbond_params_for_pose_stack(
         # check; the donor/acceptor real-mask in ``hbond_pose_scores``
         # zeros their contribution anyway.
         mask = valid_d[:, None] & valid_a[None, :]
-        don_acc_bond_sep[p] = np.where(
-            mask, sep, MAX_COUNTPAIR_SEPARATION
-        )
+        don_acc_bond_sep[p] = np.where(mask, sep, MAX_COUNTPAIR_SEPARATION)
 
     return HBondParams(
         atom_params=atom_params,
         pair_params=pair_params,
         polynomials=polynomials,
         global_params=global_params,
-        donor_acceptor_bond_sep=jnp.asarray(don_acc_bond_sep),
+        donor_acceptor_bond_sep=jax.device_put(don_acc_bond_sep),
     )
 
 
-# Cache for the (hbond_db, chemical_db) pair tables -- pure function
-# of the two databases, so memoise by ``id()`` for O(1) reuse across
-# pose stacks that share the same param db.
-_HBOND_PAIR_TABLES_CACHE: "dict[tuple[int, int], tuple]" = {}
+# The tables of :func:`pair_tables` by the ``id`` of the two databases and by
+# whether they hold float64. An entry holds both databases, which keeps their
+# ids from being reused.
+_HBOND_PAIR_TABLES_CACHE: "dict[tuple[int, int, bool], tuple]" = {}
 
 
 __all__ = [
